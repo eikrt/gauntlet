@@ -29,15 +29,24 @@ const MAX_DIFF_LINES: usize = 30;
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/help", "show commands and keys"),
     ("/clear", "start a new conversation"),
-    ("/model [name]", "list models, or switch to one"),
+    ("/model [name]", "pick the chat's model (or switch by name); / in the Team view picks an agent's"),
     ("/system [text]", "show, set, or (`/system -`) reset the system prompt"),
-    ("/tools", "list the chat's tools (gauntlet.chat.tools)"),
+    ("/prompt [name|auto]", "show the chosen prompt (gauntlet.prompts), pin one (a+b joins), or go back to auto"),
+    ("/tools", "list the chat's tools and the per-prompt request limit"),
     ("/mode [name]", "show or set the agent mode: manual, auto, plan"),
     ("/undo", "revert the agent's last file change"),
     ("/resume [N|id]", "list saved sessions, or reopen one"),
+    ("/compact [focus]", "summarize older messages to free context"),
     ("/memory", "show the project memory file (GAUNTLET.md)"),
     ("/remember <note>", "add a note to the project memory"),
-    ("/tasks", "open the tasks view (also ctrl+t)"),
+    ("/tasks", "open the tasks view (ctrl+t cycles the views)"),
+    ("/usage", "token usage per conversation, agent, task and model"),
+    ("/config", "edit this session's config overrides in gauntlet.editor"),
+    ("/modules", "list modules, what they may do, and which wait for approval"),
+    ("/reload", "reload the config"),
+    ("/diff [path]", "the agent's pending changes (review = true)"),
+    ("/apply [path]", "copy pending changes into the project"),
+    ("/discard [path]", "drop pending changes"),
     ("/quit", "exit"),
 ];
 
@@ -108,11 +117,18 @@ pub struct Chat {
     pub messages: Vec<Value>,
     /// `/system` override of `gauntlet.chat.system`.
     pub system_override: Option<Option<String>>,
+    /// The prompt chosen for the current request (`gauntlet.prompts`).
+    pub profile: Option<Profile>,
+    /// `/prompt name+name`: a fixed choice instead of automatic selection.
+    pub pinned: Option<Vec<String>>,
     pub entries: Vec<Entry>,
     /// Job id of the reply being generated.
     pub pending: Option<u64>,
     /// Bumped whenever `messages` changes, so the app knows to save.
     pub revision: u64,
+    /// Tokens in the context as of the last reply (prompt + completion);
+    /// `None` until a reply reports usage (e.g. right after a resume).
+    pub context_tokens: Option<u64>,
     /// Requests made for the current prompt (tool calls add more).
     pub turns: u32,
     /// Index in `messages` of the current prompt, to roll back to on failure.
@@ -125,6 +141,18 @@ pub struct Chat {
     scroll: Option<u16>,
     shown_offset: u16,
     max_offset: u16,
+}
+
+/// A system prompt chosen from `gauntlet.prompts` for one user prompt
+/// (kept through its tool turns).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile {
+    pub names: Vec<String>,
+    pub text: String,
+    /// How it was chosen: "rule", "router", "default" or "pinned".
+    pub source: &'static str,
+    /// The user prompt it was chosen for (re-picked on a mode change).
+    pub prompt: String,
 }
 
 /// What the app passes in for drawing.
@@ -140,6 +168,8 @@ pub struct Ctx<'a> {
     pub mode: Option<Line<'a>>,
     /// Bottom status line (model, tasks summary, notices).
     pub status: Line<'a>,
+    /// Module commands (usage, description), for the / hints.
+    pub commands: Vec<(String, String)>,
 }
 
 /// Extra request parts the app supplies: the full system prompt and tools.
@@ -163,6 +193,9 @@ impl Chat {
 
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.profile = None;
+        self.pinned = None;
+        self.context_tokens = None;
         self.revision += 1;
         self.entries.clear();
         self.scroll = None;
@@ -173,6 +206,8 @@ impl Chat {
     /// and tool calls with their results.
     pub fn restore(&mut self, messages: Vec<Value>, model: &str) {
         self.entries.clear();
+        self.profile = None;
+        self.pinned = None;
         let mut calls: Vec<(String, usize)> = Vec::new();
         for m in &messages {
             let content = m["content"].as_str().unwrap_or("").to_string();
@@ -216,12 +251,28 @@ impl Chat {
         }
         self.messages = messages;
         self.prompt_start = self.messages.len();
+        self.context_tokens = None;
         self.turns = 0;
         self.pending = None;
         self.scroll = None;
     }
 
     /// The input's text, recorded in history and cleared.
+    /// A user message added between turns (e.g. mail for a background
+    /// agent arriving while it works); sent with the next request.
+    pub fn note(&mut self, text: String) {
+        self.messages.push(json!({ "role": "user", "content": text }));
+        self.revision += 1;
+        self.entries.push(Entry::User(text));
+        self.scroll = None;
+    }
+
+    /// Seed ↑ history with prompts from earlier sessions (oldest first).
+    pub fn set_history(&mut self, prompts: Vec<String>) {
+        self.history = prompts;
+        self.history_pos = None;
+    }
+
     pub fn take_input(&mut self) -> String {
         let text = self.input.take();
         if self.history.last() != Some(&text) {
@@ -262,7 +313,7 @@ impl Chat {
             messages.push(json!({ "role": "system", "content": system }));
         }
         messages.extend(self.messages.iter().cloned());
-        Request { messages, tools: extras.tools, max_tokens: settings.max_tokens, temperature: settings.temperature }
+        Request { messages, tools: extras.tools, max_tokens: settings.max_tokens, temperature: settings.temperature, extra: None }
     }
 
     fn current(&mut self) -> Option<&mut Entry> {
@@ -292,6 +343,10 @@ impl Chat {
     /// `tool_results`) before the reply can continue; empty when done.
     pub fn finish(&mut self, result: Result<Outcome, String>) -> Vec<ToolCall> {
         self.pending = None;
+        // Prompt + completion of the latest request: what fills the context now.
+        if let Some(u) = result.as_ref().ok().and_then(|o| o.usage.as_ref()) {
+            self.context_tokens = Some(u.total);
+        }
         let Some(Entry::Assistant { outcome: slot, error, content, .. }) = self.current() else { return Vec::new() };
         match result {
             Ok(outcome) => {
@@ -317,6 +372,63 @@ impl Chat {
     /// A tool call is waiting for y/a/n.
     pub fn awaiting_approval(&self) -> bool {
         self.entries.iter().any(|e| matches!(e, Entry::Tool(ToolEntry { status: ToolStatus::Approval(_), .. })))
+    }
+
+    /// Where to cut the history for compaction: everything before the cut is
+    /// summarized, the rest kept verbatim. Between prompts that's the latest
+    /// user prompt (keeping the last exchange); during an agent run
+    /// (`mid_turn`) it's the latest assistant message (keeping only the tool
+    /// turn in progress). `None` if there's too little before it to be worth it.
+    pub fn compact_cut(&self, mid_turn: bool) -> Option<usize> {
+        let role = |i: &usize| self.messages[*i]["role"].as_str() == Some(if mid_turn { "assistant" } else { "user" });
+        let mut cut = (0..self.messages.len()).rev().find(role)?;
+        if !mid_turn && cut == 0 {
+            // A single long exchange: keep just its latest tool turn.
+            cut = (0..self.messages.len()).rev().find(|i| self.messages[*i]["role"] == "assistant")?;
+        }
+        (cut >= 2).then_some(cut)
+    }
+
+    /// The summarization request for `messages[..cut]`, as a plain-text
+    /// transcript (tool output shortened) so it fits and needs no tools.
+    pub fn compaction_request(&self, cut: usize, settings: &ChatSettings, focus: &str, max_chars: usize) -> Request {
+        let transcript = transcript(&self.messages[..cut], max_chars);
+        let mut instructions = String::from(
+            "Summarize the conversation below so that it can continue without it. Keep: what the user wants \
+             (goals, requests, preferences), decisions made, files read or changed and how, commands run and \
+             results that matter, errors and how they were solved, and open problems. If it stops in the middle \
+             of a task, state the task and the exact next step. Be concise: bullet points, no preamble. \
+             Reply with the summary only.",
+        );
+        if !focus.is_empty() {
+            instructions.push_str(&format!("\nThe user asks you to focus on: {focus}"));
+        }
+        let messages = vec![
+            json!({ "role": "system", "content": "You write compact, faithful summaries of conversations between a user and an AI coding assistant." }),
+            json!({ "role": "user", "content": format!("{instructions}\n\n<conversation>\n{transcript}\n</conversation>") }),
+        ];
+        Request { messages, tools: None, max_tokens: settings.max_tokens.max(2048), temperature: 0.2, extra: None }
+    }
+
+    /// Replace `messages[..cut]` with the summary. The kept part may start
+    /// with a user message, so the summary gets an assistant acknowledgement
+    /// to keep the roles alternating.
+    pub fn apply_compaction(&mut self, cut: usize, summary: &str) {
+        let mut head = vec![json!({
+            "role": "user",
+            "content": format!("[Earlier conversation, compacted into a summary]\n{}", summary.trim()),
+        })];
+        if self.messages.get(cut).is_some_and(|m| m["role"] == "user") {
+            head.push(json!({ "role": "assistant", "content": "Understood. I'll continue from that summary." }));
+        }
+        let n = head.len();
+        let kept = self.messages.split_off(cut);
+        self.messages = head;
+        self.messages.extend(kept);
+        // A summarized prompt can't be rolled back to; keep the summary.
+        self.prompt_start = if self.prompt_start >= cut { self.prompt_start - cut + n } else { n };
+        self.context_tokens = None;
+        self.revision += 1;
     }
 
     /// Add a tool entry; returns its index for `tool_mut`.
@@ -436,7 +548,7 @@ impl Chat {
         }
     }
 
-    fn scroll_by(&mut self, delta: i32) {
+    pub fn scroll_by(&mut self, delta: i32) {
         let next = (self.shown_offset as i32 + delta).clamp(0, self.max_offset as i32) as u16;
         self.scroll = if next >= self.max_offset { None } else { Some(next) };
     }
@@ -496,8 +608,8 @@ impl Chat {
         let typed = self.input.text();
         let hint = if typed.starts_with('/') && !typed.contains('\n') {
             let word = typed.split_whitespace().next().unwrap_or("/");
-            let matches: Vec<Span> = COMMANDS
-                .iter()
+            let all = COMMANDS.iter().map(|(c, d)| (c.to_string(), d.to_string())).chain(ctx.commands.iter().cloned());
+            let matches: Vec<Span> = all
                 .filter(|(c, _)| c.starts_with(word) || word.starts_with(c.split(' ').next().unwrap_or(c)))
                 .flat_map(|(c, d)| [Span::raw(format!(" {c}")).cyan(), format!(" {d} ").dark_gray()])
                 .collect();
@@ -507,13 +619,13 @@ impl Chat {
         } else if busy {
             Line::from(" esc stop · pgup/pgdn scroll".dark_gray())
         } else {
-            Line::from(" tab model · shift+tab mode · ctrl+o thinking · ctrl+t tasks · pgup/pgdn · ctrl+c quit".dark_gray())
+            Line::from(" tab model · shift+tab mode · ctrl+o thinking · ctrl+t views · pgup/pgdn · ctrl+c quit".dark_gray())
         };
         frame.render_widget(hint, hints);
         frame.render_widget(ctx.status.clone(), status);
     }
 
-    fn draw_transcript(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
+    pub fn draw_transcript(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
         let mut text = Text::default();
         for entry in &self.entries {
             text.push_line("");
@@ -665,5 +777,117 @@ fn push_tool(text: &mut Text, tool: &ToolEntry, spinner: char) {
         ToolStatus::Denied => text.push_line(Line::from("  ⎿ denied".dark_gray().italic())),
         ToolStatus::Skipped(why) => text.push_line(Line::from(format!("  ⎿ {why}").dark_gray().italic())),
         _ => {}
+    }
+}
+
+/// Messages as a readable transcript for summarizing. Tool results and very
+/// long messages are shortened; if it's still over `max_chars`, it's cut
+/// harder, then the middle goes.
+fn transcript(messages: &[Value], max_chars: usize) -> String {
+    let render = |tool_cap: usize, message_cap: usize| -> String {
+        let cap = |s: &str, n: usize| -> String {
+            if s.chars().count() <= n {
+                s.to_string()
+            } else {
+                format!("{}… [{} more characters]", s.chars().take(n).collect::<String>(), s.chars().count() - n)
+            }
+        };
+        let mut out = Vec::new();
+        for m in messages {
+            let content = m["content"].as_str().unwrap_or("");
+            match m["role"].as_str() {
+                Some("user") => out.push(format!("USER: {}", cap(content, message_cap))),
+                Some("assistant") => {
+                    if !content.trim().is_empty() {
+                        out.push(format!("ASSISTANT: {}", cap(content, message_cap)));
+                    }
+                    for call in m["tool_calls"].as_array().into_iter().flatten() {
+                        let name = call.pointer("/function/name").and_then(Value::as_str).unwrap_or("?");
+                        let args = call.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("");
+                        out.push(format!("ASSISTANT CALLED {name}({})", cap(args, 500)));
+                    }
+                }
+                Some("tool") => out.push(format!("TOOL RESULT: {}", cap(content, tool_cap))),
+                _ => {}
+            }
+        }
+        out.join("\n\n")
+    };
+    let mut text = render(1500, 6000);
+    if text.len() > max_chars {
+        text = render(300, 2000);
+    }
+    if text.len() > max_chars {
+        // Keep the start (the original goals) and the recent end.
+        let chars: Vec<char> = text.chars().collect();
+        let head = max_chars / 4;
+        let tail = max_chars - head;
+        if chars.len() > head + tail {
+            text = format!(
+                "{}\n\n[… middle of the conversation omitted …]\n\n{}",
+                chars[..head].iter().collect::<String>(),
+                chars[chars.len() - tail..].iter().collect::<String>()
+            );
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(role: &str, content: &str) -> Value {
+        json!({ "role": role, "content": content })
+    }
+
+    fn tool_turn(id: &str) -> Vec<Value> {
+        vec![
+            json!({ "role": "assistant", "content": "", "tool_calls": [{ "id": id, "type": "function", "function": { "name": "read", "arguments": "{}" } }] }),
+            json!({ "role": "tool", "tool_call_id": id, "content": "file" }),
+        ]
+    }
+
+    #[test]
+    fn compaction_keeps_the_last_exchange_and_valid_roles() {
+        let mut chat = Chat::default();
+        chat.messages = vec![msg("user", "one"), msg("assistant", "a1"), msg("user", "two"), msg("assistant", "a2")];
+        assert_eq!(chat.compact_cut(false), Some(2));
+        chat.apply_compaction(2, "- did one");
+        let roles: Vec<&str> = chat.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"], "summary + ack, then the kept exchange");
+        assert!(chat.messages[0]["content"].as_str().unwrap().contains("- did one"));
+        assert_eq!(chat.messages[2]["content"], "two");
+        assert_eq!(chat.context_tokens, None);
+    }
+
+    #[test]
+    fn mid_run_compaction_keeps_the_current_tool_turn() {
+        let mut chat = Chat::default();
+        chat.messages = vec![msg("user", "fix the build")];
+        chat.messages.extend(tool_turn("a"));
+        chat.messages.extend(tool_turn("b"));
+        // Between prompts, one long exchange: cut before its latest tool turn.
+        assert_eq!(chat.compact_cut(false), Some(3));
+        assert_eq!(chat.compact_cut(true), Some(3));
+        chat.apply_compaction(3, "- goal: fix the build");
+        let roles: Vec<&str> = chat.messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["user", "assistant", "tool"], "no ack needed before an assistant message");
+        assert_eq!(chat.messages[2]["tool_call_id"], "b");
+    }
+
+    #[test]
+    fn short_conversations_are_not_compacted() {
+        let mut chat = Chat::default();
+        chat.messages = vec![msg("user", "hi"), msg("assistant", "hello")];
+        assert_eq!(chat.compact_cut(false), None);
+    }
+
+    #[test]
+    fn transcript_shortens_tool_output_to_fit() {
+        let messages = vec![msg("user", "goal"), json!({ "role": "tool", "tool_call_id": "x", "content": "y".repeat(10_000) })];
+        let full = transcript(&messages, 1_000_000);
+        assert!(full.starts_with("USER: goal") && full.contains("[8500 more characters]"), "{}", &full[..80]);
+        assert!(transcript(&messages, 600).len() < 1_000);
     }
 }

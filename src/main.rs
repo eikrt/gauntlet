@@ -5,13 +5,20 @@ mod client;
 mod config;
 mod convo;
 mod input;
+mod isolate;
 mod memory;
+mod modules;
+mod overlay;
+mod permissions;
+mod podman;
+mod proxy;
 mod report;
 mod results;
 mod sandbox;
 mod session;
 mod stats;
 mod tui;
+mod vm;
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -38,6 +45,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The agent's bash commands re-enter here to be sandboxed (never returns).
     if args.first().is_some_and(|a| a == sandbox::HELPER) {
         sandbox::helper(&args[1..]);
+    }
+    // Inside the micro-VM: run the agent's commands.
+    if args.first().is_some_and(|a| a == "__vm-agent") {
+        vm::agent(&args[1..]);
     }
     if args.first().is_some_and(|a| a == "report") {
         return report::run(&args[1..]);
@@ -189,7 +200,7 @@ fn run_once(target: &config::Target, lua: &mlua::Lua, task: &config::Task) -> (C
         print!("reply  : ");
         // Reasoning is shown dimmed on a terminal and omitted otherwise.
         let mut last = Delta::Content;
-        let result = client::complete(&target.server, &target.model, &convo.request(task), |kind, text| {
+        let result = client::complete(&target.server, &target.model, &target.access, &convo.request(task), None, |kind, text| {
             if kind == Delta::Reasoning && !tty {
                 return true;
             }

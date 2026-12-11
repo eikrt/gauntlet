@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,12 +18,27 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent::{self, BashHandle, Mode, Prepared, Workspace};
 use crate::chat::{self, Chat, ToolEntry, ToolStatus};
+use agents::BackgroundAgent;
+
+mod agents;
+mod dashboard;
+mod form;
+mod profile;
+mod picker;
+mod review;
+mod settings;
+
+use settings::terminal_extras;
+
+use dashboard::{Ledger, Source};
+use profile::Routing;
 use crate::check::{self, CheckResult, TaskVerdict, Verdict};
 use crate::client::{self, Delta, Outcome, ToolCall};
 use crate::config::{self, Config, Request};
 use crate::convo::{self, Conversation};
 use crate::results::Recorder;
 use crate::memory;
+use crate::modules;
 use crate::session::{self, Session};
 use crate::stats;
 use serde_json::Value;
@@ -131,15 +146,29 @@ struct Job {
     id: u64,
     server: String,
     model: String,
+    /// API key and request overrides for hosted APIs.
+    access: client::Access,
     request: Request,
-    /// The task has tool handlers, so this turn may be followed by another.
+    /// A benchmark task's turn: tasks run one at a time among themselves, so
+    /// their timings stay comparable.
+    task: bool,
+    /// The task has tool handlers, so this turn may be followed by another:
+    /// its slot stays taken until the app calls `release` (after queueing the
+    /// follow-up at the front), so the run's turns stay together.
     hold: bool,
+    /// Which conversation this belongs to ("chat", "agent:<name>", …): it
+    /// goes back to the server slot it used last, whose prompt cache still
+    /// holds the conversation so far.
+    affinity: String,
+    /// The llama.cpp slot (`id_slot`) the queue picked; `None` without pinning.
+    slot: Option<usize>,
 }
 
-/// FIFO of jobs, except that follow-up turns of a running conversation jump
-/// the queue so a run's turns stay together. After a `hold` job the worker
-/// waits until the main thread has handled its result (and pushed any
-/// follow-up) and calls `release`.
+/// Jobs in priority order (follow-up turns and chat requests go to the
+/// front). Several workers take jobs as long as the job's server has a free
+/// slot (`limits`, from the server's slot count) and, for tasks, no other
+/// task is running. With slot pinning, each job also gets a free server
+/// slot, its conversation's previous one when that's free.
 #[derive(Default)]
 struct JobQueue {
     state: Mutex<QueueState>,
@@ -149,7 +178,59 @@ struct JobQueue {
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<Job>,
-    held: bool,
+    /// Requests in flight (or held) per server.
+    running: HashMap<String, usize>,
+    /// Parallel requests allowed per server; 1 until known.
+    limits: HashMap<String, usize>,
+    /// A task job is in flight or held.
+    task_busy: bool,
+    /// Finished `hold` jobs still occupying their slot: id → (server, task, slot).
+    held: HashMap<u64, (String, bool, Option<usize>)>,
+    /// Pinning: which server slots are in use (one flag per slot); servers
+    /// without an entry aren't pinned.
+    slots: HashMap<String, Vec<bool>>,
+    /// Pinning: the slot each (server, affinity) used last.
+    homes: HashMap<(String, String), usize>,
+}
+
+impl QueueState {
+    /// Take the first job that may run now, marking its slot taken.
+    fn take(&mut self) -> Option<Job> {
+        let i = self.jobs.iter().position(|job| {
+            let running = self.running.get(&job.server).copied().unwrap_or(0);
+            let limit = self.limits.get(&job.server).copied().unwrap_or(1);
+            running < limit && !(job.task && self.task_busy)
+        })?;
+        let mut job = self.jobs.remove(i)?;
+        *self.running.entry(job.server.clone()).or_default() += 1;
+        self.task_busy |= job.task;
+        if let Some(busy) = self.slots.get_mut(&job.server) {
+            let key = (job.server.clone(), job.affinity.clone());
+            let home = self.homes.get(&key).copied().filter(|&s| s < busy.len() && !busy[s]);
+            // Home slot if free, else any free one (which becomes home);
+            // none free (a limit above the slot count): let the server pick.
+            if let Some(slot) = home.or_else(|| busy.iter().position(|b| !b)) {
+                busy[slot] = true;
+                self.homes.insert(key, slot);
+                job.slot = Some(slot);
+            }
+        }
+        Some(job)
+    }
+
+    fn free(&mut self, server: &str, task: bool, slot: Option<usize>) {
+        if let Some(n) = self.running.get_mut(server) {
+            *n = n.saturating_sub(1);
+        }
+        if task {
+            self.task_busy = false;
+        }
+        if let (Some(slot), Some(busy)) = (slot, self.slots.get_mut(server)) {
+            if let Some(b) = busy.get_mut(slot) {
+                *b = false;
+            }
+        }
+    }
 }
 
 impl JobQueue {
@@ -160,25 +241,63 @@ impl JobQueue {
         } else {
             state.jobs.push_back(job);
         }
-        self.ready.notify_one();
+        self.ready.notify_all();
     }
 
+    /// The first job that may run now (blocks until there is one).
     fn pop(&self) -> Job {
         let mut state = self.state.lock().unwrap();
         loop {
-            if !state.held {
-                if let Some(job) = state.jobs.pop_front() {
-                    state.held = job.hold;
-                    return job;
-                }
+            if let Some(job) = state.take() {
+                return job;
             }
             state = self.ready.wait(state).unwrap();
         }
     }
 
-    fn release(&self) {
-        self.state.lock().unwrap().held = false;
-        self.ready.notify_one();
+    /// A worker is done with `job` (called before its result is reported,
+    /// so a `release` for it always finds it).
+    fn done(&self, job: &Job, reported: bool) {
+        let mut state = self.state.lock().unwrap();
+        if job.hold && reported {
+            state.held.insert(job.id, (job.server.clone(), job.task, job.slot));
+        } else {
+            state.free(&job.server, job.task, job.slot);
+            self.ready.notify_all();
+        }
+    }
+
+    /// The app has handled a finished `hold` job; free its slot.
+    fn release(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if let Some((server, task, slot)) = state.held.remove(&id) {
+            state.free(&server, task, slot);
+            self.ready.notify_all();
+        }
+    }
+
+    /// Parallel requests for `server`, and its slot count when requests
+    /// should be pinned to slots (`None`: no pinning).
+    fn set_limit(&self, server: &str, limit: usize, pin_slots: Option<usize>) {
+        let mut state = self.state.lock().unwrap();
+        state.limits.insert(server.to_string(), limit.max(1));
+        match pin_slots {
+            // Keep the in-use flags if the count didn't change (a reload).
+            Some(n) if state.slots.get(server).is_some_and(|b| b.len() == n) => {}
+            Some(n) => {
+                state.slots.insert(server.to_string(), vec![false; n]);
+            }
+            None => {
+                state.slots.remove(server);
+            }
+        }
+        self.ready.notify_all();
+    }
+
+    /// (requests in flight, limit) for a server.
+    fn load(&self, server: &str) -> (usize, usize) {
+        let state = self.state.lock().unwrap();
+        (state.running.get(server).copied().unwrap_or(0), state.limits.get(server).copied().unwrap_or(1))
     }
 }
 
@@ -191,6 +310,8 @@ enum Report {
     ToolOutput(u64, String),
     /// An agent bash command finished: the result for the model.
     ToolDone(u64, String),
+    /// A server's context window (`None`: it didn't say).
+    ServerProps(String, client::ServerProps),
 }
 
 /// The tool calls of one chat turn, answered in order.
@@ -212,6 +333,35 @@ enum BatchState {
     Bash { id: u64, handle: BashHandle },
 }
 
+/// A summarization of older messages (`/compact`, or automatic when the
+/// context fills).
+struct Compaction {
+    id: u64,
+    /// `chat.messages[..cut]` are being summarized.
+    cut: usize,
+    /// Its transcript entry.
+    entry: usize,
+    then: AfterCompact,
+}
+
+/// What to do once a compaction is done.
+enum AfterCompact {
+    /// `/compact`: nothing more.
+    Nothing,
+    /// Auto, before sending this prompt.
+    Prompt(String),
+    /// Auto, in the middle of an agent run: send its next turn.
+    Continue,
+}
+
+/// A module pointed the agent at another root (`app.set_root`), e.g. a
+/// `/wtree` worktree, with extra bash-writable paths.
+#[derive(Clone)]
+struct RootOverride {
+    root: PathBuf,
+    writable: Vec<PathBuf>,
+}
+
 /// How an "always allow" key reads in the UI.
 fn always_label(key: &str) -> String {
     match key.strip_prefix("bash:") {
@@ -228,10 +378,30 @@ type RunPos = (usize, usize, usize);
 enum View {
     Chat,
     Tasks,
+    /// Background agents (ctrl+t from the chat when there are any).
+    Team,
+    /// Token usage per conversation and model (`/usage`).
+    Usage,
 }
 
 struct App {
     view: View,
+    /// The board a module shows in the Team view (`gauntlet.board`), and
+    /// how much of the Team view it takes (b cycles).
+    board: Option<Vec<modules::BoardColumn>>,
+    board_size: agents::BoardSize,
+    /// A module's progress bar (`gauntlet.progress`) under the Team view's agent list.
+    progress: Option<modules::Progress>,
+    /// Pending changes in the review overlay (`/diff`), for the status line.
+    pending: usize,
+    last_pending_check: Instant,
+    /// A module's form popup (`app.form`), when open (it takes every key).
+    form: Option<form::Form>,
+    /// The model picker popup, when open (it takes every key).
+    picker: Option<picker::ModelPicker>,
+    /// Token usage since launch, for the dashboard.
+    usage: Ledger,
+    usage_scroll: u16,
     chat: Chat,
     config_path: PathBuf,
     config: Config,
@@ -257,11 +427,27 @@ struct App {
     mode: Mode,
     /// Approval keys allowed for the rest of the session (`a`).
     always: HashSet<String>,
+    /// A module's `app.set_root` (the agent works there instead).
+    root_override: Option<RootOverride>,
+    /// A module's `app.badge`, shown in the chat's status line.
+    badge: Option<String>,
+    /// Background agents (`app.spawn`, e.g. `/team`), shown in the Team view.
+    agents: Vec<BackgroundAgent>,
+    agent_sel: usize,
+    /// A summarization in progress (`/compact` or automatic).
+    compaction: Option<Compaction>,
+    /// The router choosing the system prompt for a waiting prompt (`gauntlet.prompts`).
+    routing: Option<Routing>,
     /// Tool calls of the current chat turn.
     batch: Option<ToolBatch>,
     /// For agent bash threads to report output.
     report_tx: Sender<Report>,
     recorder: Recorder,
+    /// Context window per server URL, as reported by the server (fetched in
+    /// the background; a missing key means not asked yet).
+    context_sizes: HashMap<String, Option<u64>>,
+    /// Slot count per server URL (`/props` `total_slots`), for parallel requests.
+    server_slots: HashMap<String, Option<usize>>,
     /// The working directory at launch (canonical): where the memory file is.
     cwd: PathBuf,
     /// Where this directory's sessions are saved (`None`: no home dir).
@@ -273,10 +459,17 @@ struct App {
     /// Last reload or results-file message: (message, is_error).
     notice: Option<(String, bool)>,
     watch: Watch,
+    /// A file to open in `gauntlet.editor` (`/config`); the event loop
+    /// suspends the TUI for it.
+    edit: Option<PathBuf>,
+    /// The terminal reports shift+enter (keyboard enhancement is on).
+    enhanced: bool,
 }
 
 struct Watch {
     mtime: Option<SystemTime>,
+    /// The session config's (`/config`).
+    session_mtime: Option<SystemTime>,
     changed_at: Option<Instant>,
     last_poll: Instant,
 }
@@ -285,7 +478,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
     let cancelled = Arc::new(Mutex::new(HashSet::new()));
     let jobs = Arc::new(JobQueue::default());
     let (report_tx, reports) = mpsc::channel();
-    spawn_worker(jobs.clone(), cancelled.clone(), report_tx.clone());
+    spawn_workers(jobs.clone(), cancelled.clone(), report_tx.clone());
     let recorder = Recorder::new(&config_path, &config);
     let notice = recorder.path().map(|p| (format!("results → {}", p.display()), false));
     let cwd = std::env::current_dir().and_then(|d| d.canonicalize()).unwrap_or_default();
@@ -299,6 +492,10 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         welcome += &format!("\nagent in {} · read, write, edit, bash · shift+tab: manual → auto → plan · /undo reverts the last change", agent.root.display());
         welcome += &format!("\n{}", agent.bash_policy().describe());
     }
+    let waiting: Vec<String> = config.modules.iter().filter(|m| !m.approved).filter_map(|m| m.file.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+    if !waiting.is_empty() {
+        welcome += &format!("\nmodules waiting for your approval: {} (run their command, or /modules)", waiting.join(", "));
+    }
     if !config.chat.tools.is_empty() {
         let names: Vec<&str> = config.chat.tools.iter().map(|t| t.name.as_str()).collect();
         welcome += &format!("\ntools: {}", names.join(", "));
@@ -311,10 +508,24 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         welcome += &format!("\n{} task(s) from {} are running — ctrl+t to see them.", config.tasks.len(), config_path.display());
     }
     chat.info(welcome);
+    if let Some(dir) = &sessions {
+        chat.set_history(session::load_history(dir));
+    }
     let mut app = App {
         view: View::Chat,
+        picker: None,
+        form: None,
+        pending: 0,
+        last_pending_check: Instant::now(),
+        board: None,
+        board_size: agents::BoardSize::Compact,
+        progress: None,
+        usage: Ledger::default(),
+        usage_scroll: 0,
         chat,
         cwd: cwd.clone(),
+        context_sizes: HashMap::new(),
+        server_slots: HashMap::new(),
         sessions: sessions.clone(),
         session: sessions.as_deref().map(Session::new),
         saved_revision: 0,
@@ -322,11 +533,19 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         mode: config.agent.as_ref().map_or(Mode::Manual, |a| a.mode),
         always: HashSet::new(),
         batch: None,
+        compaction: None,
+        routing: None,
+        root_override: None,
+        badge: None,
+        agents: Vec::new(),
+        agent_sel: 0,
         report_tx,
         tasks: config.tasks.iter().map(|t| TaskState::new(t.fingerprint(), config.targets.len())).collect(),
         table: TableState::default().with_selected((!config.tasks.is_empty()).then_some(0)),
         target: 0,
-        watch: Watch { mtime: mtime(&config_path), changed_at: None, last_poll: Instant::now() },
+        watch: Watch { mtime: mtime(&config_path), session_mtime: None, changed_at: None, last_poll: Instant::now() },
+        edit: None,
+        enhanced: false,
         config_path,
         config,
         scroll: None,
@@ -342,6 +561,10 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         notice,
     };
     app.enqueue_all();
+    app.fetch_context_sizes();
+    for server in app.config.targets.iter().map(|t| t.server.clone()).collect::<Vec<_>>() {
+        app.apply_parallel(&server);
+    }
     if resume {
         app.resume(None);
     }
@@ -349,17 +572,10 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
     let terminal = ratatui::init();
     // Bracketed paste keeps pasted newlines from submitting; the keyboard
     // enhancement lets terminals that support it report shift+enter.
-    let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let mut out = std::io::stdout();
-    let _ = execute!(out, EnableBracketedPaste);
-    if enhanced {
-        let _ = execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
-    }
+    app.enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
+    terminal_extras(true, app.enhanced);
     let result = app.event_loop(terminal);
-    if enhanced {
-        let _ = execute!(out, PopKeyboardEnhancementFlags);
-    }
-    let _ = execute!(out, DisableBracketedPaste);
+    terminal_extras(false, app.enhanced);
     ratatui::restore();
     result
 }
@@ -368,31 +584,32 @@ fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// One worker runs jobs sequentially: a local llama.cpp server typically
-/// serves a single slot, so parallel requests would only queue up there.
-fn spawn_worker(queue: Arc<JobQueue>, cancelled: Arc<Mutex<HashSet<u64>>>, report_tx: Sender<Report>) {
-    let is_cancelled = move |id: u64| cancelled.lock().unwrap().contains(&id);
-    thread::spawn(move || {
-        loop {
+/// Workers taking jobs from the queue. The queue decides how many run at
+/// once (per server: its slot count), so there are simply enough threads.
+const WORKERS: usize = 16;
+
+fn spawn_workers(queue: Arc<JobQueue>, cancelled: Arc<Mutex<HashSet<u64>>>, report_tx: Sender<Report>) {
+    for _ in 0..WORKERS {
+        let (queue, cancelled, report_tx) = (queue.clone(), cancelled.clone(), report_tx.clone());
+        let is_cancelled = move |id: u64| cancelled.lock().unwrap().contains(&id);
+        thread::spawn(move || loop {
             let job = queue.pop();
             if is_cancelled(job.id) {
-                if job.hold {
-                    queue.release();
-                }
+                queue.done(&job, false);
                 continue;
             }
             if report_tx.send(Report::Started(job.id)).is_err() {
                 break;
             }
-            let result = client::complete(&job.server, &job.model, &job.request, |kind, text| {
-                !is_cancelled(job.id)
-                    && report_tx.send(Report::Delta(job.id, kind, text.to_string())).is_ok()
+            let result = client::complete(&job.server, &job.model, &job.access, &job.request, job.slot, |kind, text| {
+                !is_cancelled(job.id) && report_tx.send(Report::Delta(job.id, kind, text.to_string())).is_ok()
             });
+            queue.done(&job, true);
             if report_tx.send(Report::Finished(job.id, result)).is_err() {
                 break;
             }
-        }
-    });
+        });
+    }
 }
 
 impl App {
@@ -402,7 +619,16 @@ impl App {
                 self.apply(report);
             }
             self.poll_config();
+            // Actions from module code that ran outside a command (tool handlers).
+            for action in modules::take_actions() {
+                self.apply_action(action);
+            }
             self.autosave();
+            self.sync_overlay();
+            if self.last_pending_check.elapsed() >= WATCH_INTERVAL {
+                self.last_pending_check = Instant::now();
+                self.refresh_pending();
+            }
             terminal.draw(|frame| self.draw(frame))?;
             self.tick = self.tick.wrapping_add(1);
 
@@ -418,11 +644,18 @@ impl App {
                 _ => continue,
             };
             let quit = match self.view {
+                _ if self.form.is_some() => self.form_key(key),
+                _ if self.picker.is_some() => self.picker_key(key),
                 View::Chat => self.chat_key(key),
                 View::Tasks => self.tasks_key(key),
+                View::Team => self.team_key(key),
+                View::Usage => self.dashboard_key(key),
             };
             if quit {
                 return Ok(());
+            }
+            if let Some(path) = self.edit.take() {
+                self.run_editor(&mut terminal, &path)?;
             }
         }
     }
@@ -434,7 +667,7 @@ impl App {
             KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('q') => return true,
             KeyCode::Esc | KeyCode::Char('i') => self.view = View::Chat,
-            KeyCode::Char('t') if ctrl => self.view = View::Chat,
+            KeyCode::Char('t') if ctrl => self.next_view(),
             KeyCode::Char('j') | KeyCode::Down => self.select(1),
             KeyCode::Char('k') | KeyCode::Up => self.select(-1),
             KeyCode::Char('g') | KeyCode::Home => self.select(isize::MIN),
@@ -457,7 +690,9 @@ impl App {
                     self.cancel(i);
                 }
             }
-            KeyCode::Char('R') => self.reload(),
+            KeyCode::Char('R') => {
+                let _ = self.reload();
+            }
             _ => {}
         }
         false
@@ -482,7 +717,7 @@ impl App {
         match self.chat.handle_key(key) {
             chat::Action::None => {}
             chat::Action::Quit => return true,
-            chat::Action::Tasks => self.view = View::Tasks,
+            chat::Action::Tasks => self.next_view(),
             chat::Action::Thinking => self.show_reasoning = !self.show_reasoning,
             chat::Action::Model(delta) => self.select_target(delta),
             chat::Action::Mode => self.cycle_mode(),
@@ -493,6 +728,12 @@ impl App {
                     return false;
                 }
                 let text = self.chat.take_input();
+                // Kept per directory, so ↑ finds it in later sessions too.
+                if let Some(dir) = &self.sessions {
+                    if let Err(e) = session::append_history(dir, &text) {
+                        self.notice = Some((e, true));
+                    }
+                }
                 return self.submit(text.trim().to_string());
             }
         }
@@ -505,10 +746,18 @@ impl App {
         if let Some(command) = text.strip_prefix('/') {
             return self.command(command);
         }
+        match self.chat.compact_cut(false).filter(|_| self.context_nearly_full()) {
+            Some(cut) => self.start_compaction(cut, "", AfterCompact::Prompt(text)),
+            None => self.send_prompt(text),
+        }
+        false
+    }
+
+    /// Send a prompt whose system prompt is chosen (`chat.profile`).
+    fn send_chosen(&mut self, text: String) {
         let extras = self.extras();
         let request = self.chat.begin(text, &self.config.targets[self.target].name, &self.config.chat, extras);
         self.send_chat(request);
-        false
     }
 
     /// System prompt and tools for the next chat request. The system prompt
@@ -525,14 +774,14 @@ impl App {
             // A plain chat still gets the date and OS.
             None => parts.push(agent::environment()),
         }
-        if let Some(memory) = memory::load(&self.cwd) {
+        if let Some(memory) = memory::load(&self.memory_dir()) {
             parts.push(memory.prompt(self.workspace.is_some()));
             // The model has the whole file now; let it edit without a read.
             if let (false, Some(workspace)) = (memory.truncated, &mut self.workspace) {
                 workspace.mark_read(&memory.path);
             }
         }
-        parts.extend(self.chat.system(settings).map(str::to_string));
+        parts.extend(profile::user_system(&self.chat, settings));
         let system = (!parts.is_empty()).then(|| parts.join("\n\n"));
         if self.workspace.is_none() {
             return chat::Extras { system, tools: settings.tool_schemas.clone() };
@@ -553,14 +802,15 @@ impl App {
         let target = &self.config.targets[self.target];
         let id = self.next_id;
         self.next_id += 1;
-        let job = Job { id, server: target.server.clone(), model: target.model.clone(), request, hold: false };
+        let job = Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity: "chat".into(), slot: None };
         self.chat.pending = Some(id);
+        self.track(id, Source::Chat, self.target);
         self.jobs.push(job, true);
     }
 
     /// A chat reply or its tool calls are in progress.
     fn chat_busy(&self) -> bool {
-        self.chat.pending.is_some() || self.batch.is_some()
+        self.chat.pending.is_some() || self.batch.is_some() || self.compaction.is_some() || self.routing.is_some()
     }
 
     /// A chat turn ended: work through its tool calls (`advance_batch`).
@@ -569,13 +819,22 @@ impl App {
         if calls.is_empty() {
             return;
         }
-        if self.chat.turns >= self.config.chat.max_turns {
-            let results: Vec<String> = calls.iter().map(|_| "(not run: max_turns reached)".to_string()).collect();
+        let max_turns = self.config.chat.max_turns;
+        if self.chat.turns >= max_turns {
+            // The history stays valid, so "continue" picks up from here.
+            let results: Vec<String> = calls
+                .iter()
+                .map(|_| format!("(not run: the {max_turns}-request limit for this prompt was reached; the user may say continue)"))
+                .collect();
             for call in &calls {
-                let entry = ToolEntry::new(format!("{} {}", call.name, call.arguments), ToolStatus::Skipped("max_turns reached".into()));
+                let entry = ToolEntry::new(format!("{} {}", call.name, call.arguments), ToolStatus::Skipped("not run: request limit reached".into()));
                 self.chat.push_tool(entry);
             }
             self.chat.tool_results(&calls, &results);
+            self.chat.info(format!(
+                "Paused after {max_turns} requests for this prompt (gauntlet.chat.max_turns). \
+                 Type \"continue\" to keep going, or raise the limit in the config."
+            ));
             return;
         }
         self.batch = Some(ToolBatch { calls, results: Vec::new(), entry: 0, state: BatchState::Idle, stop: false });
@@ -595,9 +854,7 @@ impl App {
                 let batch = self.batch.take().expect("checked");
                 self.chat.tool_results(&batch.calls, &batch.results);
                 if !batch.stop {
-                    let extras = self.extras();
-                    let request = self.chat.next(&self.config.targets[self.target].name, &self.config.chat, extras);
-                    self.send_chat(request);
+                    self.continue_turn();
                 }
                 return;
             }
@@ -807,6 +1064,7 @@ impl App {
             return;
         }
         self.mode = self.mode.next();
+        self.repick_profile();
         // Switching to auto answers a pending question.
         if self.mode == Mode::Auto && self.batch.as_ref().is_some_and(|b| matches!(b.state, BatchState::Approval(..))) {
             self.approve(false);
@@ -844,23 +1102,33 @@ impl App {
                 self.stop_chat();
                 self.chat.clear();
                 self.saved_revision = self.chat.revision;
-                self.session = self.sessions.as_deref().map(Session::new);
+                self.set_session(self.sessions.as_deref().map(Session::new));
                 self.chat.info(format!("new conversation with {}", self.config.targets[self.target].name));
             }
             "tasks" => self.view = View::Tasks,
-            "model" | "models" if arg.is_empty() => {
-                let list: Vec<String> = self
+            "usage" => self.view = View::Usage,
+            "config" => self.open_config(),
+            "diff" | "apply" | "discard" => self.review_command(name, arg),
+            "reload" => match self.reload() {
+                Ok(()) => self.chat.info("config reloaded"),
+                Err(e) => self.chat.info(format!("reload failed, the old config stays:\n{e}")),
+            },
+            "modules" => {
+                let lines: Vec<String> = self
                     .config
-                    .targets
+                    .modules
                     .iter()
-                    .enumerate()
-                    .map(|(n, t)| {
-                        let mark = if n == self.target { "▶" } else { " " };
-                        format!("{mark} {}  ({} @ {})", t.name, t.model, t.server)
+                    .map(|m| {
+                        let name = m.file.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                        let needs = if m.needs.is_empty() { "nothing".to_string() } else { m.needs.join(", ") };
+                        let state = if m.approved { "runs" } else { "waiting for approval (run its command)" };
+                        format!("  {name:<16} needs {needs:<24} {state}")
                     })
                     .collect();
-                self.chat.info(format!("models (tab cycles, /model <name> picks):\n{}", list.join("\n")));
+                let text = if lines.is_empty() { "no modules".to_string() } else { format!("modules (restricted Lua; `--! needs:` asks for more):\n{}", lines.join("\n")) };
+                self.chat.info(text);
             }
+            "model" | "models" if arg.is_empty() => self.open_model_picker(None),
             "model" | "models" => match self.config.targets.iter().position(|t| t.name == arg || t.model == arg) {
                 Some(t) => {
                     self.target = t;
@@ -877,6 +1145,7 @@ impl App {
                 let current = self.chat.system(&self.config.chat).unwrap_or("(none)").to_string();
                 self.chat.info(format!("system prompt → {current}"));
             }
+            "prompt" | "prompts" => self.prompt_command(arg),
             "undo" => {
                 let message = match &mut self.workspace {
                     None => "no agent (gauntlet.agent isn't set)".to_string(),
@@ -888,6 +1157,7 @@ impl App {
             "mode" => match agent::Mode::parse(arg) {
                 Some(mode) if self.workspace.is_some() => {
                     self.mode = mode;
+                    self.repick_profile();
                     self.chat.info(format!("mode → {arg}"));
                 }
                 Some(_) => self.chat.info("no agent (gauntlet.agent isn't set)"),
@@ -910,6 +1180,16 @@ impl App {
                     self.cwd.display()
                 )),
             },
+            "compact" => {
+                if self.chat_busy() {
+                    self.chat.info("busy — esc first, then /compact");
+                } else {
+                    match self.chat.compact_cut(false) {
+                        Some(cut) => self.start_compaction(cut, arg, AfterCompact::Nothing),
+                        None => self.chat.info("nothing to compact yet: the conversation is still short"),
+                    }
+                }
+            }
             "resume" | "sessions" => {
                 if self.chat_busy() {
                     self.chat.info("busy — esc first, then /resume");
@@ -918,25 +1198,33 @@ impl App {
                 }
             }
             "tools" => {
-                let tools = &self.config.chat.tools;
-                if tools.is_empty() {
+                let mut list: Vec<String> = Vec::new();
+                if self.workspace.is_some() {
+                    list.push(format!("  {}  (agent built-ins)", agent::TOOLS.join(", ")));
+                }
+                for t in &self.config.chat.tools {
+                    let note = if t.handler.is_some() { "" } else { "  (no handler: the reply stops at the call)" };
+                    list.push(format!("  {}{note}", t.name));
+                }
+                if list.is_empty() {
                     self.chat.info("no chat tools — add them to gauntlet.chat.tools (same format as task tools)");
                 } else {
-                    let list: Vec<String> = tools
-                        .iter()
-                        .map(|t| format!("  {}{}", t.name, if t.handler.is_some() { "" } else { "  (no handler: the reply stops at the call)" }))
-                        .collect();
-                    self.chat.info(format!("tools (max_turns {}):\n{}", self.config.chat.max_turns, list.join("\n")));
+                    let max_turns = self.config.chat.max_turns;
+                    self.chat.info(format!("tools (up to {max_turns} requests per prompt, gauntlet.chat.max_turns):\n{}", list.join("\n")));
                 }
             }
             "help" | "?" => {
-                let commands: Vec<String> = chat::COMMANDS.iter().map(|(c, d)| format!("  {c:<16} {d}")).collect();
+                let mut commands: Vec<String> = chat::COMMANDS.iter().map(|(c, d)| format!("  {c:<16} {d}")).collect();
+                for c in &self.config.commands {
+                    commands.push(format!("  {:<16} {}  (module)", c.usage, c.description));
+                }
                 self.chat.info(format!(
-                    "commands:\n{}\nkeys: enter send · alt+enter / shift+enter / ctrl+j newline · ↑↓ history · esc stop\n      tab model · shift+tab agent mode · y/a/n answer approvals · ctrl+o thinking · ctrl+t tasks · ctrl+u clear line · ctrl+w delete word · ctrl+c quit",
+                    "commands:\n{}\nkeys: enter send · alt+enter / shift+enter / ctrl+j newline · ↑↓ history · esc stop\n      tab model · shift+tab agent mode · y/a/n answer approvals · ctrl+o thinking · ctrl+t views (team, tasks, usage) · ctrl+u clear line · ctrl+w delete word · ctrl+c quit",
                     commands.join("\n")
                 ));
             }
-            _ => self.chat.info(format!("unknown command /{name} — /help lists them")),
+            // Commands from modules/*.lua (and the config).
+            _ => return self.module_command(name, arg),
         }
         false
     }
@@ -1008,14 +1296,188 @@ impl App {
                 ));
                 // Restoring isn't a change worth re-saving.
                 self.saved_revision = self.chat.revision;
-                self.session = Some(loaded.session);
+                self.set_session(Some(loaded.session));
             }
+        }
+    }
+
+    /// Send the next turn of an agent run, compacting first if the context
+    /// is nearly full (long runs on big projects fill it mid-task).
+    fn continue_turn(&mut self) {
+        if let Some(cut) = self.chat.compact_cut(true).filter(|_| self.context_nearly_full()) {
+            return self.start_compaction(cut, "", AfterCompact::Continue);
+        }
+        self.send_next_turn();
+    }
+
+    fn send_next_turn(&mut self) {
+        let extras = self.extras();
+        let request = self.chat.next(&self.config.targets[self.target].name, &self.config.chat, extras);
+        self.send_chat(request);
+    }
+
+    /// The last reply filled at least `gauntlet.chat.auto_compact` of the
+    /// server's context window (both must be known).
+    fn context_nearly_full(&self) -> bool {
+        let (Some(fraction), Some(used)) = (self.config.chat.auto_compact, self.chat.context_tokens) else { return false };
+        let Some(size) = self.context_size(self.target) else { return false };
+        used as f64 >= fraction * size as f64
+    }
+
+    /// Ask the model to summarize `chat.messages[..cut]`; `then` says what
+    /// happens once the summary is in.
+    fn start_compaction(&mut self, cut: usize, focus: &str, then: AfterCompact) {
+        let target = &self.config.targets[self.target];
+        // Roughly half the window at ~4 characters per token, leaving room
+        // for the summary; generous when the window size is unknown.
+        let max_chars = self.context_size(self.target).map_or(200_000, |n| n as usize * 2);
+        let request = self.chat.compaction_request(cut, &self.config.chat, focus, max_chars);
+        let title = match then {
+            AfterCompact::Nothing => format!("compact {cut} earlier messages"),
+            _ => format!("context nearly full: compacting {cut} earlier messages"),
+        };
+        let entry = self.chat.push_tool(ToolEntry::new(title, ToolStatus::Running(Instant::now())));
+        let id = self.next_id;
+        self.next_id += 1;
+        let job = Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity: "compact".into(), slot: None };
+        self.jobs.push(job, true);
+        self.track(id, Source::Compaction, self.target);
+        self.compaction = Some(Compaction { id, cut, entry, then });
+    }
+
+    fn finish_compaction(&mut self, result: Result<Outcome, String>) {
+        let Some(c) = self.compaction.take() else { return };
+        let summary = match result {
+            Ok(o) if !o.content.trim().is_empty() => Ok(o.content),
+            Ok(_) => Err("the model returned an empty summary".to_string()),
+            Err(e) => Err(e),
+        };
+        let (status, output) = match summary {
+            Ok(summary) => {
+                self.chat.apply_compaction(c.cut, &summary);
+                (ToolStatus::Done, summary)
+            }
+            // The conversation is left as it was.
+            Err(e) => (ToolStatus::Failed, format!("compaction failed: {e}")),
+        };
+        if let Some(entry) = self.chat.tool_mut(c.entry) {
+            entry.status = status;
+            entry.output = output;
+        }
+        match c.then {
+            AfterCompact::Nothing => {}
+            AfterCompact::Prompt(text) => self.send_prompt(text),
+            AfterCompact::Continue => self.send_next_turn(),
+        }
+    }
+
+    /// Esc while summarizing: keep the conversation as it was; a prompt that
+    /// was waiting goes back into the input box.
+    fn cancel_compaction(&mut self) {
+        let Some(c) = self.compaction.take() else { return };
+        self.cancel_ids(std::iter::once(c.id));
+        if let Some(entry) = self.chat.tool_mut(c.entry) {
+            entry.status = ToolStatus::Skipped("compaction cancelled".into());
+        }
+        if let AfterCompact::Prompt(text) = c.then {
+            self.chat.input.set(text);
+        }
+    }
+
+    /// Run a module's slash command and apply what it asked for.
+    fn module_command(&mut self, name: &str, arg: &str) -> bool {
+        let Some(command) = self.config.commands.iter().find(|c| c.name == name).cloned() else {
+            self.chat.info(format!("unknown command /{name} — /help lists them"));
+            return false;
+        };
+        let ctx = modules::Context {
+            cwd: self.cwd.clone(),
+            root: self.workspace.as_ref().map(|w| w.root.clone()),
+            busy: self.chat_busy(),
+            model: self.config.targets[self.target].name.clone(),
+            mode: format!("{:?}", self.mode).to_lowercase(),
+            data_dir: self.sessions.clone(),
+            agents: self.agent_infos(),
+            models: self.config.targets.iter().map(|t| t.name.clone()).collect(),
+        };
+        match command.run(&self.config.lua, arg, &ctx) {
+            Err(e) => self.chat.info(e),
+            Ok(actions) => {
+                for action in actions {
+                    self.apply_action(action);
+                }
+            }
+        }
+        false
+    }
+
+    fn apply_action(&mut self, action: modules::Action) {
+        match action {
+            modules::Action::Info(text) => self.chat.info(text),
+            modules::Action::Badge(badge) => self.badge = badge,
+            modules::Action::Board(board) => self.board = board,
+            modules::Action::Progress(progress) => self.progress = progress,
+            modules::Action::Form(spec) => self.open_form(*spec),
+            modules::Action::ApproveModule(file, hash, needs) => match crate::permissions::approve(&file, &hash, &needs) {
+                Err(e) => self.chat.info(format!("couldn't save the approval: {e}")),
+                Ok(()) => match self.reload() {
+                    Ok(()) => self.chat.info(format!("approved {} ({}); run its command again", file.display(), needs.join(", "))),
+                    Err(e) => self.chat.info(format!("approved, but the config didn't reload: {e}")),
+                },
+            },
+            modules::Action::Clear => {
+                self.stop_chat();
+                self.chat.clear();
+                self.saved_revision = self.chat.revision;
+                self.set_session(self.sessions.as_deref().map(Session::new));
+            }
+            modules::Action::Send(prompt) => {
+                if self.chat_busy() {
+                    self.chat.info("busy — the module's prompt wasn't sent");
+                } else {
+                    self.send_prompt(prompt);
+                }
+            }
+            modules::Action::Spawn(spec) => self.spawn_agent(*spec),
+            modules::Action::Wake(name, text) => self.wake_agent(&name, text),
+            modules::Action::Stop(name) => self.stop_agents(name.as_deref()),
+            modules::Action::Dismiss => self.dismiss_agents(),
+            modules::Action::Model(agent, model) => self.set_agent_model(agent.as_deref(), model),
+            modules::Action::Root(root, writable) => {
+                let Some(agent) = &self.config.agent else {
+                    return self.chat.info("a module tried to move the agent, but there's no agent (gauntlet.agent)");
+                };
+                match root.map(|r| r.canonicalize().map_err(|e| format!("{}: {e}", r.display()))).transpose() {
+                    Err(e) => self.chat.info(format!("can't move the agent: {e}")),
+                    Ok(None) => {
+                        self.root_override = None;
+                        self.workspace = Some(Workspace::new(agent.root.clone(), agent.bash_policy()));
+                    }
+                    Ok(Some(root)) => {
+                        self.workspace = Some(Workspace::new(root.clone(), agent.bash_policy_in(&root, &writable)));
+                        self.root_override = Some(RootOverride { root, writable });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Where the project memory file is read from: a module's root override
+    /// (e.g. a worktree) when it has one, else the launch directory.
+    fn memory_dir(&self) -> PathBuf {
+        match &self.root_override {
+            Some(o) if memory::find(&o.root).is_some() => o.root.clone(),
+            _ => self.cwd.clone(),
         }
     }
 
     /// Esc in the chat: abort the reply being generated.
     fn stop_chat(&mut self) {
-        if self.batch.is_some() {
+        if self.compaction.is_some() {
+            self.cancel_compaction();
+        } else if self.routing.is_some() {
+            self.cancel_routing();
+        } else if self.batch.is_some() {
             self.stop_batch();
         } else if let Some(id) = self.chat.pending {
             self.cancel_ids(std::iter::once(id));
@@ -1037,6 +1499,37 @@ impl App {
 
     /// Reports for unknown ids (cancelled, or dropped by a reload) are ignored.
     fn apply(&mut self, report: Report) {
+        if let Report::Finished(id, result) = &report {
+            self.usage.finished(*id, result);
+        }
+        // Background agents' requests and commands first.
+        let Some(report) = self.agent_report(report) else { return };
+        if let Some(id) = self.compaction.as_ref().map(|c| c.id) {
+            match report {
+                Report::Started(r) | Report::Delta(r, ..) if r == id => return,
+                Report::Finished(r, result) if r == id => {
+                    self.finish_compaction(result);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(id) = self.routing.as_ref().map(|r| r.id) {
+            match report {
+                Report::Started(r) | Report::Delta(r, ..) if r == id => return,
+                Report::Finished(r, result) if r == id => {
+                    self.finish_routing(result);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Report::ServerProps(server, props) = report {
+            self.context_sizes.insert(server.clone(), props.n_ctx);
+            self.server_slots.insert(server.clone(), props.slots);
+            self.apply_parallel(&server);
+            return;
+        }
         if matches!(report, Report::ToolOutput(..) | Report::ToolDone(..)) {
             return self.apply_tool_report(report);
         }
@@ -1046,8 +1539,6 @@ impl App {
                 Report::Delta(id, kind, text) if Some(id) == self.chat.pending => return self.chat.delta(kind, &text),
                 Report::Finished(id, result) if Some(id) == self.chat.pending => {
                     self.finish_chat(result);
-                    // Chat jobs with tool handlers are `hold` jobs too.
-                    self.jobs.release();
                     return;
                 }
                 _ => {}
@@ -1096,10 +1587,11 @@ impl App {
             }
             Report::Finished(id, result) => {
                 self.finish(id, result);
-                // Every Finished report unblocks a worker waiting on a `hold` job.
-                self.jobs.release();
+                // A finished `hold` task turn kept its slot until now (its
+                // follow-up, if any, is already at the front of the queue).
+                self.jobs.release(id);
             }
-            Report::ToolOutput(..) | Report::ToolDone(..) => {}
+            Report::ToolOutput(..) | Report::ToolDone(..) | Report::ServerProps(..) => {}
         }
     }
 
@@ -1151,8 +1643,9 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let hold = self.config.tasks[task].tools.iter().any(|t| t.handler.is_some());
-        let target = &self.config.targets[target];
-        Job { id, server: target.server.clone(), model: target.model.clone(), request, hold }
+        self.track(id, Source::Task(self.config.tasks[task].name.clone()), target);
+        let t = &self.config.targets[target];
+        Job { id, server: t.server.clone(), model: t.model.clone(), access: t.access.clone(), request, task: true, hold, affinity: "task".into(), slot: None }
     }
 
     /// Queue `task.runs` fresh runs on one model, unless runs are pending there.
@@ -1218,19 +1711,52 @@ impl App {
 
     // ---- Config reload ----------------------------------------------------
 
+    /// Whether the agent (its file tools, or bash under its sandbox) could
+    /// have written `path`.
+    fn agent_can_write(&self, path: &std::path::Path) -> bool {
+        let Some(w) = &self.workspace else { return false };
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        path.starts_with(&w.root)
+            || match &w.bash {
+                crate::sandbox::BashPolicy::Landlock { writable, .. } => writable.iter().any(|d| path.starts_with(d)),
+                crate::sandbox::BashPolicy::Podman(c) => path.starts_with(&c.spec.root) || c.spec.mounts.iter().any(|d| path.starts_with(d)),
+                crate::sandbox::BashPolicy::Vm(v) => path.starts_with(&v.spec.root),
+                crate::sandbox::BashPolicy::Unconfined => true,
+                crate::sandbox::BashPolicy::Unavailable(_) => false,
+            }
+    }
+
     /// Reload once the config file's mtime has changed and then settled.
     fn poll_config(&mut self) {
         if self.watch.last_poll.elapsed() < WATCH_INTERVAL {
             return;
         }
         self.watch.last_poll = Instant::now();
+        // The session config too, when it's edited outside /config.
+        let session = self.session_config().as_deref().and_then(mtime);
+        if session != self.watch.session_mtime {
+            self.watch.session_mtime = session;
+            self.watch.changed_at = Some(Instant::now());
+        }
         let mtime = mtime(&self.config_path);
         if mtime != self.watch.mtime {
             self.watch.mtime = mtime;
             self.watch.changed_at = Some(Instant::now());
         } else if self.watch.changed_at.is_some_and(|t| t.elapsed() >= WATCH_INTERVAL) {
             self.watch.changed_at = None;
-            self.reload();
+            // The config runs unsandboxed: if the agent could have written it,
+            // don't run the change behind your back.
+            let modules = self.config_path.parent().map(|d| d.join("modules"));
+            if self.agent_can_write(&self.config_path) || modules.as_deref().is_some_and(|m| self.agent_can_write(m)) {
+                let msg = format!(
+                    "{} changed. The agent can write there, so it isn't reloaded automatically: check the change, then /reload.",
+                    self.config_path.display()
+                );
+                self.notice = Some((msg.clone(), true));
+                self.chat.info(msg);
+            } else {
+                let _ = self.reload();
+            }
         }
     }
 
@@ -1238,13 +1764,15 @@ impl App {
     /// (name, server, model): an unchanged task keeps its runs on unchanged
     /// models (even in-flight ones); everything else is re-run, and pending
     /// runs that no longer apply are cancelled. On error the old config stays.
-    fn reload(&mut self) {
-        let new = match config::load(&self.config_path) {
+    fn reload(&mut self) -> Result<(), String> {
+        let session = self.session_config();
+        self.watch.session_mtime = session.as_deref().and_then(mtime);
+        let new = match config::load_with(&self.config_path, session.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 let msg = e.to_string();
                 self.notice = Some((format!("reload failed: {}", msg.lines().next().unwrap_or("")), true));
-                return;
+                return Err(msg);
             }
         };
         let selected = self.table.selected().map(|i| self.config.tasks[i].name.clone());
@@ -1292,13 +1820,25 @@ impl App {
         }
 
         let models_changed = old_targets != new.targets;
-        // The agent keeps its read/undo history unless its root moved.
-        match (&new.agent, &mut self.workspace) {
-            (None, _) => self.workspace = None,
-            (Some(a), Some(w)) if a.root == w.root => w.bash = a.bash_policy(),
-            (Some(a), _) => self.workspace = Some(Workspace::new(a.root.clone(), a.bash_policy())),
+        // The agent keeps its read/undo history unless its root moved; under a
+        // module's root override (e.g. a worktree) it stays there with the
+        // reloaded settings.
+        match (&new.agent, &mut self.workspace, &self.root_override) {
+            (None, _, _) => {
+                self.workspace = None;
+                self.root_override = None;
+            }
+            (Some(a), Some(w), Some(o)) => w.bash = a.bash_policy_in(&o.root, &o.writable),
+            (Some(a), Some(w), None) if a.root == w.root => w.bash = a.bash_policy(),
+            (Some(a), _, _) => self.workspace = Some(Workspace::new(a.root.clone(), a.bash_policy())),
         }
         self.config = new;
+        // New servers in the reloaded config get their context size asked.
+        self.fetch_context_sizes();
+        // `gauntlet.parallel` may have changed.
+        for server in self.config.targets.iter().map(|t| t.server.clone()).collect::<Vec<_>>() {
+            self.apply_parallel(&server);
+        }
         let index = selected.and_then(|name| self.config.tasks.iter().position(|t| t.name == name));
         self.table.select(index.or((!self.config.tasks.is_empty()).then_some(0)));
         self.target = self.config.targets.iter().position(|t| t.name == selected_target).unwrap_or(0);
@@ -1310,6 +1850,7 @@ impl App {
             msg.push_str(" (models changed)");
         }
         self.notice = Some((msg, false));
+        Ok(())
     }
 
     // ---- Navigation -------------------------------------------------------
@@ -1363,6 +1904,18 @@ impl App {
     // ---- Rendering --------------------------------------------------------
 
     fn draw(&mut self, frame: &mut Frame) {
+        self.draw_view(frame);
+        self.draw_picker(frame);
+        self.draw_form(frame);
+    }
+
+    fn draw_view(&mut self, frame: &mut Frame) {
+        if self.view == View::Team {
+            return self.draw_team(frame);
+        }
+        if self.view == View::Usage {
+            return self.draw_dashboard(frame);
+        }
         if self.view == View::Chat {
             let ctx = chat::Ctx {
                 model: &self.config.targets[self.target].name,
@@ -1372,6 +1925,7 @@ impl App {
                 busy: self.chat_busy(),
                 mode: self.workspace.is_some().then(|| mode_label(self.mode)),
                 status: self.chat_status(),
+                commands: self.config.commands.iter().map(|c| (c.usage.clone(), c.description.clone())).collect(),
             };
             self.chat.draw(frame, frame.area(), &ctx);
             return;
@@ -1410,6 +1964,68 @@ impl App {
         (pass, fail, error, unchecked, pending)
     }
 
+    /// A target's context window: its `context` setting, else what its
+    /// server reported.
+    fn context_size(&self, target: usize) -> Option<u64> {
+        let target = &self.config.targets[target];
+        target.context.or_else(|| self.context_sizes.get(&target.server).copied().flatten())
+    }
+
+    /// Ask each server we haven't asked yet for its context window, on
+    /// background threads (a slow or missing server never blocks the UI).
+    /// Hosted APIs have no `/props`; their targets set `context` instead.
+    fn fetch_context_sizes(&mut self) {
+        for target in &self.config.targets {
+            if self.context_sizes.contains_key(&target.server) || !client::has_props(&target.server, &target.access) {
+                continue;
+            }
+            // Mark as asked so a reload doesn't ask again while this runs.
+            self.context_sizes.insert(target.server.clone(), None);
+            let (server, tx) = (target.server.clone(), self.report_tx.clone());
+            thread::spawn(move || {
+                let props = client::server_props(&server);
+                let _ = tx.send(Report::ServerProps(server, props));
+            });
+        }
+    }
+
+    /// Parallel requests for `server`: a target's `parallel` for it, else
+    /// `gauntlet.parallel`, else the server's slot count (1 until known).
+    /// Requests are pinned to slots (`id_slot`) once the server has
+    /// reported how many it has, unless `gauntlet.slot_pinning = false`.
+    fn apply_parallel(&self, server: &str) {
+        let slots = self.server_slots.get(server).copied().flatten();
+        let pin = slots.filter(|_| self.config.slot_pinning);
+        let own = self.config.targets.iter().filter(|t| t.server == server).find_map(|t| t.parallel);
+        self.jobs.set_limit(server, own.or(self.config.parallel).or(slots).unwrap_or(1), pin);
+    }
+
+    /// `ctx 12.3k/131k 9%` for the chat's status line, colored by how full.
+    fn context_gauge(&self) -> Vec<Span<'static>> {
+        let size = self.context_size(self.target);
+        let used = self.chat.context_tokens;
+        let text = match (used, size) {
+            (None, None) => return Vec::new(),
+            (Some(u), None) => format!(" ctx {}", short_count(u)),
+            (None, Some(s)) => format!(" ctx –/{}", short_count(s)),
+            (Some(u), Some(s)) => format!(" ctx {}/{} {}%", short_count(u), short_count(s), u * 100 / s.max(1)),
+        };
+        let percent = match (used, size) {
+            (Some(u), Some(s)) => u * 100 / s.max(1),
+            _ => 0,
+        };
+        let style = match percent {
+            p if p >= 85 => Style::new().red().bold(),
+            p if p >= 60 => Style::new().yellow(),
+            _ => Style::new().dark_gray(),
+        };
+        let mut spans = vec![Span::styled(text, style)];
+        if percent >= 85 {
+            spans.push(" (nearly full: /compact summarizes, /clear starts fresh)".red());
+        }
+        spans
+    }
+
     /// Chat view's bottom line: model, background tasks, last notice.
     fn chat_status(&self) -> Line<'static> {
         let target = &self.config.targets[self.target];
@@ -1417,6 +2033,32 @@ impl App {
             format!(" {} ", target.name).black().on_cyan().bold(),
             format!(" {} ", target.server).dark_gray(),
         ];
+        if self.pending > 0 {
+            spans.push(format!(" Δ{} pending (/diff) ", self.pending).black().on_yellow());
+        }
+        if !self.agents.is_empty() {
+            let working = self.agents.iter().filter(|a| a.status() == "working").count();
+            let idle = self.agents.iter().filter(|a| a.status() == "idle").count();
+            spans.push(" team ".dark_gray());
+            if working > 0 {
+                spans.push(format!("{working}⚙ ").yellow());
+            }
+            spans.push(format!("{idle}●").green());
+            spans.push(" (ctrl+t)".dark_gray());
+        }
+        if let Some(badge) = &self.badge {
+            spans.push(format!(" {badge} ").black().on_yellow());
+        }
+        if let Some(profile) = self.profile_badge() {
+            spans.push(format!(" {profile}").magenta());
+        }
+        // Requests in flight on this server, when it runs several at once.
+        let (running, limit) = self.jobs.load(&target.server);
+        if limit > 1 {
+            let style = if running > 0 { Style::new().yellow() } else { Style::new().dark_gray() };
+            spans.push(Span::styled(format!(" {running}/{limit} slots"), style));
+        }
+        spans.extend(self.context_gauge());
         if !self.config.tasks.is_empty() {
             let (pass, fail, error, unchecked, pending) = self.task_counts();
             spans.push(" tasks ".dark_gray());
@@ -1666,6 +2308,7 @@ impl App {
     fn draw_footer(&self, frame: &mut Frame, area: Rect) {
         let keys = [
             ("esc", "chat"),
+            ("ctrl+t", "usage"),
             ("j/k", "task"),
             ("h/l", "run"),
             ("Tab", "model"),
@@ -1878,5 +2521,116 @@ fn mode_label(mode: Mode) -> Line<'static> {
         Mode::Manual => Line::from(vec![" manual ".bold(), "· asks before edits & commands (shift+tab) ".dark_gray()]),
         Mode::Auto => Line::from(vec![" ⏵⏵ auto ".yellow().bold(), "· edits & commands run without asking (shift+tab) ".dark_gray()]),
         Mode::Plan => Line::from(vec![" ⏸ plan ".cyan().bold(), "· read-only, drafts a plan (shift+tab) ".dark_gray()]),
+    }
+}
+
+/// 950 → "950", 12345 → "12.3k", 131072 → "131k".
+fn short_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=99_999 => format!("{:.1}k", n as f64 / 1000.0),
+        _ => format!("{}k", n / 1000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
+    fn job(id: u64, server: &str, task: bool, hold: bool) -> Job {
+        affine(id, server, task, hold, "chat")
+    }
+
+    fn affine(id: u64, server: &str, task: bool, hold: bool, affinity: &str) -> Job {
+        let request = Request { messages: Vec::new(), tools: None, max_tokens: 1, temperature: 0.0, extra: None };
+        Job { id, server: server.into(), model: "m".into(), access: Default::default(), request, task, hold, affinity: affinity.into(), slot: None }
+    }
+
+    fn ids(state: &mut QueueState) -> Vec<u64> {
+        std::iter::from_fn(|| state.take()).map(|j| j.id).collect()
+    }
+
+    #[test]
+    fn queue_runs_up_to_the_slot_limit_in_order() {
+        let q = JobQueue::default();
+        for id in 1..=5 {
+            q.push(job(id, "a", false, false), false);
+        }
+        q.push(job(9, "a", false, false), true); // chat request: front
+        q.set_limit("a", 4, None);
+        let mut state = q.state.lock().unwrap();
+        assert_eq!(ids(&mut state), [9, 1, 2, 3], "four at once, priority first");
+        state.free("a", false, None);
+        assert_eq!(ids(&mut state), [4]);
+    }
+
+    #[test]
+    fn tasks_run_one_at_a_time_beside_agents() {
+        let q = JobQueue::default();
+        q.set_limit("a", 4, None);
+        q.push(job(1, "a", true, false), false);
+        q.push(job(2, "a", true, false), false);
+        q.push(job(3, "a", false, false), false);
+        let mut state = q.state.lock().unwrap();
+        assert_eq!(ids(&mut state), [1, 3], "the second task waits; the agent job doesn't");
+        state.free("a", true, None);
+        assert_eq!(ids(&mut state), [2]);
+    }
+
+    #[test]
+    fn held_jobs_keep_their_slot_until_released() {
+        let q = JobQueue::default();
+        q.push(job(1, "a", true, true), false);
+        q.push(job(2, "a", true, false), false);
+        let first = q.pop();
+        q.done(&first, true);
+        assert!(q.state.lock().unwrap().take().is_none(), "slot held for the follow-up");
+        q.release(1);
+        assert_eq!(q.pop().id, 2);
+        // A cancelled (unreported) hold job frees its slot right away.
+        let q = JobQueue::default();
+        q.push(job(3, "a", true, true), false);
+        q.push(job(4, "a", true, false), false);
+        let j = q.pop();
+        q.done(&j, false);
+        assert_eq!(q.pop().id, 4);
+    }
+
+    #[test]
+    fn conversations_return_to_their_slot() {
+        let q = JobQueue::default();
+        q.set_limit("a", 4, Some(4));
+        let run = |id, who: &str| {
+            q.push(affine(id, "a", false, false, who), false);
+            q.pop()
+        };
+        // Three conversations at once get three different slots.
+        let (x, y, z) = (run(1, "agent:x"), run(2, "agent:y"), run(3, "chat"));
+        let slots = [x.slot.unwrap(), y.slot.unwrap(), z.slot.unwrap()];
+        assert!(slots[0] != slots[1] && slots[1] != slots[2] && slots[0] != slots[2], "{slots:?}");
+        for j in [&x, &y, &z] {
+            q.done(j, true);
+        }
+        // Their next turns come back to the same slots, in any order.
+        assert_eq!(run(4, "chat").slot, z.slot);
+        assert_eq!(run(5, "agent:x").slot, x.slot);
+        // Home busy (agent:x is running): agent:x's second request takes another free slot.
+        let other = run(6, "agent:x");
+        assert!(other.slot.is_some() && other.slot != x.slot);
+    }
+
+    #[test]
+    fn no_pinning_without_a_slot_count() {
+        let q = JobQueue::default();
+        q.set_limit("a", 4, None);
+        q.push(job(1, "a", false, false), false);
+        assert_eq!(q.pop().slot, None);
+    }
+    #[test]
+    fn short_counts() {
+        assert_eq!(short_count(950), "950");
+        assert_eq!(short_count(12_345), "12.3k");
+        assert_eq!(short_count(131_072), "131k");
     }
 }

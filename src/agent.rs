@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::sandbox::BashPolicy;
+use crate::sandbox::{BashPolicy, Hardening};
 
 /// Cap on lines returned by one `read` (per range when no limit is given).
 const READ_LIMIT: usize = 2000;
@@ -71,17 +71,63 @@ pub struct AgentSettings {
     /// Extra directories bash may write to, besides the working directory
     /// and the temp dirs (canonical).
     pub writable: Vec<PathBuf>,
+    /// Network, resource limits and environment for sandboxed commands
+    /// (`network`, `limits`, `keep_env`).
+    pub hardening: Hardening,
+    /// Agent changes go to a per-session overlay until `/apply` (`review`).
+    pub review: bool,
+    /// `sandbox = "podman"`: run bash in a container made from these.
+    pub podman: Option<crate::podman::Settings>,
+    /// `sandbox = "vm"`: run bash in a micro-VM made from these.
+    pub vm: Option<crate::vm::Settings>,
 }
+
+/// Devices bash may write to under the sandbox. With the pty devices a
+/// command can open terminals (tmux, script); it could also write to (print
+/// on) the user's other terminals, but not type into them: the helper's
+/// seccomp filter blocks the TIOCSTI and TIOCLINUX ioctls.
+const DEVICES: [&str; 3] = ["/dev/null", "/dev/ptmx", "/dev/pts"];
 
 impl AgentSettings {
     /// The bash policy these settings ask for. Writable by default: the
-    /// working directory, `/tmp` and `$TMPDIR`, and `/dev/null`.
+    /// working directory, `/tmp` and `$TMPDIR`, `/dev/null`, and the pty
+    /// devices (`/dev/ptmx`, `/dev/pts`) so tmux and other programs that need
+    /// a terminal can run.
     pub fn bash_policy(&self) -> BashPolicy {
+        self.bash_policy_in(&self.root, &[])
+    }
+
+    /// The same policy for another root (a `/wtree` worktree), plus `extra`
+    /// writable paths (the repository's `.git`, which worktree commits need).
+    pub fn bash_policy_in(&self, root: &Path, extra: &[PathBuf]) -> BashPolicy {
         if !self.sandbox {
             return BashPolicy::Unconfined;
         }
-        let mut writable = vec![self.root.clone()];
-        for dir in [PathBuf::from("/tmp"), std::env::temp_dir(), PathBuf::from("/dev/null")] {
+        if let Some(settings) = &self.podman {
+            return self.podman_policy(settings, root, extra);
+        }
+        if let Some(settings) = &self.vm {
+            if let Err(why) = crate::vm::available(settings) {
+                return BashPolicy::Unavailable(format!("{why}, so bash is disabled"));
+            }
+            let net = match (&self.hardening.hosts, self.hardening.connect.as_deref()) {
+                (Some(hosts), _) => match crate::proxy::start(hosts) {
+                    Ok(socket) => crate::vm::Net::Proxy(socket),
+                    Err(e) => return BashPolicy::Unavailable(e),
+                },
+                (None, Some([])) => crate::vm::Net::None,
+                _ => crate::vm::Net::All,
+            };
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(e) => return BashPolicy::Unavailable(format!("can't find gauntlet's executable for the VM: {e}")),
+            };
+            let spec = crate::vm::Spec { settings: settings.clone(), root: root.to_path_buf(), hide: self.hardening.hide.clone(), net, exe, hosts: self.hardening.hosts.clone().unwrap_or_default() };
+            return BashPolicy::Vm(std::sync::Arc::new(crate::vm::Vm::new(spec)));
+        }
+        let mut writable = vec![root.to_path_buf()];
+        writable.extend(extra.iter().cloned());
+        for dir in DEVICES.iter().map(PathBuf::from).chain([PathBuf::from("/tmp"), std::env::temp_dir()]) {
             if let Ok(dir) = dir.canonicalize() {
                 writable.push(dir);
             }
@@ -89,7 +135,79 @@ impl AgentSettings {
         writable.extend(self.writable.iter().cloned());
         let mut seen = std::collections::HashSet::new();
         writable.retain(|p| seen.insert(p.clone()));
-        BashPolicy::landlock(writable)
+        let mut hardening = self.hardening.clone();
+        // reads = "project": the root (the project, or a /wtree worktree), system
+        // dirs and toolchains, then the user's `readable` (writable paths are
+        // readable anyway).
+        if let Some(extra) = &self.hardening.readable {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let mut readable = vec![root.to_path_buf()];
+            readable.extend(crate::sandbox::default_readable(home.as_deref()));
+            readable.extend(extra.iter().cloned());
+            let mut seen = std::collections::HashSet::new();
+            readable.retain(|p| seen.insert(p.clone()));
+            hardening.readable = Some(readable);
+        }
+        let isolation = match self.isolation(root, &writable) {
+            Ok(plan) => plan,
+            Err(why) => return BashPolicy::Unavailable(why),
+        };
+        BashPolicy::landlock(writable, hardening, isolation)
+    }
+
+    /// `sandbox = "podman"`: a container with the project (and writable dirs)
+    /// mounted, `hide` files masked, limits as `--ulimit`/`--memory`.
+    fn podman_policy(&self, settings: &crate::podman::Settings, root: &Path, extra: &[PathBuf]) -> BashPolicy {
+        if let Err(why) = crate::podman::available() {
+            return BashPolicy::Unavailable(format!("{why}, so bash is disabled"));
+        }
+        let l = &self.hardening.limits;
+        let mut limits = Vec::new();
+        for (name, value) in [("cpu", l.cpu), ("fsize", l.file_size), ("nproc", l.processes)] {
+            if let Some(v) = value {
+                limits.push(format!("--ulimit={name}={v}:{v}"));
+            }
+        }
+        if let Some(m) = l.memory {
+            limits.push(format!("--memory={m}"));
+        }
+        let mut mounts: Vec<PathBuf> = extra.to_vec();
+        mounts.extend(self.writable.iter().cloned());
+        mounts.retain(|m| m.as_path() != root);
+        let spec = crate::podman::Spec {
+            settings: settings.clone(),
+            root: root.to_path_buf(),
+            mounts,
+            hide: self.hardening.hide.clone(),
+            no_network: self.hardening.connect.as_deref() == Some(&[]),
+            limits,
+        };
+        BashPolicy::Podman(std::sync::Arc::new(crate::podman::Container::new(spec)))
+    }
+
+    /// `isolate = true`: what stays visible in the emptied home and the
+    /// private /tmp (the project, writable dirs except the temp ones, which
+    /// become private, toolchains, `readable` extras), what to hide, and the
+    /// network: none, or the allowlisting proxy (started here).
+    fn isolation(&self, root: &Path, writable: &[PathBuf]) -> Result<Option<crate::isolate::Plan>, String> {
+        use crate::isolate::{Net, Plan};
+        if !self.hardening.isolate {
+            return Ok(None);
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| h.canonicalize().ok());
+        let temp: Vec<PathBuf> = [PathBuf::from("/tmp"), std::env::temp_dir()].iter().filter_map(|p| p.canonicalize().ok()).collect();
+        let mut keep = vec![root.to_path_buf()];
+        keep.extend(writable.iter().filter(|p| !temp.contains(p) && !DEVICES.iter().any(|d| p.as_path() == Path::new(d))).cloned());
+        keep.extend(crate::sandbox::default_readable(home.as_deref()).into_iter().filter(|p| home.as_ref().is_some_and(|h| p.starts_with(h))));
+        keep.extend(self.hardening.readable.iter().flatten().cloned());
+        let mut seen = std::collections::HashSet::new();
+        keep.retain(|p| seen.insert(p.clone()));
+        let net = match (&self.hardening.hosts, self.hardening.connect.as_deref()) {
+            (Some(hosts), _) => Net::Proxy(crate::proxy::start(hosts)?),
+            (None, Some([])) => Net::Empty,
+            _ => Net::Shared,
+        };
+        Ok(Some(Plan { project: root.to_path_buf(), home, keep, hide: self.hardening.hide.clone(), net, overlay: None }))
     }
 }
 
@@ -146,7 +264,7 @@ pub fn schemas(mode: Mode) -> Vec<Value> {
     ));
     tools.push(function(
         "bash",
-        "Run a shell command in the working directory in a fresh bash (no state carries over; nothing interactive). Returns exit code and combined stdout/stderr.",
+        &bash_description(),
         json!({
             "type": "object",
             "properties": {
@@ -157,6 +275,22 @@ pub fn schemas(mode: Mode) -> Vec<Value> {
         }),
     ));
     tools
+}
+
+/// ripgrep is on PATH (checked once). Then agents are told to search with
+/// it: left alone, models reach for grep -r and find, which are slower and
+/// wade through .gitignored build output.
+pub fn has_rg() -> bool {
+    static RG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RG.get_or_init(|| std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join("rg").is_file())))
+}
+
+fn bash_description() -> String {
+    let mut d = "Run a shell command in the working directory in a fresh bash (no state carries over; nothing interactive). Returns exit code and combined stdout/stderr.".to_string();
+    if has_rg() {
+        d.push_str(" Search with rg (ripgrep), not grep or find.");
+    }
+    d
 }
 
 /// Date and OS, for the start of the system prompt: models otherwise guess
@@ -187,11 +321,75 @@ pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy) -> String {
         root.display(),
         environment()
     );
-    if let BashPolicy::Landlock { writable, .. } = bash {
+    if mode != Mode::Plan && has_rg() {
+        prompt.push_str(
+            "\nSearch with rg (ripgrep), not grep or find: `rg -n 'pattern'`, `rg -n -t rust 'fn name' src/`, \
+             `rg --files | rg 'name'` to find files, `rg -l 'pattern'` for just the file names. \
+             It skips .gitignored files (build output, dependencies) and is much faster; add `--hidden` or `-uu` only when you need those.",
+        );
+    }
+    if let BashPolicy::Landlock { writable, hardening, isolation, .. } = bash {
         prompt.push_str(&format!(
             "\nbash runs in a Landlock sandbox: it can read anything but write only in {}. \
              \"Permission denied\" when writing elsewhere is the sandbox; work within those directories.",
             writable_summary(root, writable)
+        ));
+        if let Some(plan) = isolation {
+            prompt.push_str(
+                " Each command runs isolated: your home directory is empty apart from the project and toolchains, \
+                 /tmp is private and starts empty for every command (keep files you need later in the project), \
+                 other processes aren't visible, and secret files like .env read as empty (the file tools refuse them).",
+            );
+            match &plan.net {
+                crate::isolate::Net::Proxy(_) => prompt.push_str(&format!(
+                    " Network access goes through a proxy that only allows {} (HTTPS_PROXY is set, so curl, git, cargo, npm and pip use it); \
+                     other hosts get 403 and other protocols (ssh, raw TCP, DNS) don't work.",
+                    hardening.hosts.as_deref().unwrap_or_default().join(", ")
+                )),
+                crate::isolate::Net::Empty => prompt.push_str(" There is no network at all."),
+                crate::isolate::Net::Shared => {}
+            }
+        }
+        if hardening.readable.is_some() {
+            prompt.push_str(
+                " It can only read the working directory, the writable paths, system directories and toolchains; \
+                 \"Permission denied\" when reading elsewhere (e.g. the home directory) is the sandbox too, so don't retry.",
+            );
+        }
+        match hardening.connect.as_deref() {
+            None => {}
+            Some([]) => prompt.push_str(" It has no network access (no TCP connections); don't retry commands that need it."),
+            Some(ports) => {
+                let ports: Vec<String> = ports.iter().map(u16::to_string).collect();
+                prompt.push_str(&format!(
+                    " Outgoing TCP connections are only allowed to ports {} (on any host, localhost included); others fail, so don't retry them.",
+                    ports.join(", ")
+                ));
+            }
+        }
+    }
+    if let BashPolicy::Vm(v) = bash {
+        prompt.push_str(&format!(
+            "\nbash runs in a micro-VM with its own kernel: only the working directory is shared with your machine (plus its \
+             read-only Nix store, so the usual tools are there); /tmp and the rest are the VM's own. Files like .env read as empty there.{}",
+            match &v.spec.net {
+                crate::vm::Net::None => " There is no network.".to_string(),
+                crate::vm::Net::All => String::new(),
+                crate::vm::Net::Proxy(_) => format!(
+                    " Network access goes only through a proxy that allows {} (HTTPS_PROXY is set); everything else is blocked.",
+                    v.spec.hosts.join(", ")
+                ),
+            }
+        ));
+    }
+    if let BashPolicy::Podman(c) = bash {
+        prompt.push_str(&format!(
+            "\nbash runs in a Podman container ({}): only the working directory{} is shared with your machine; \
+             everything else is the container's own (it lasts until gauntlet exits), so tools you need may have to be \
+             installed with the image's package manager. Files like .env read as empty there.{}",
+            c.spec.settings.image,
+            if c.spec.mounts.is_empty() { "" } else { " and the writable dirs" },
+            if c.spec.no_network { " There is no network." } else { "" }
         ));
     }
     match mode {
@@ -212,7 +410,7 @@ fn writable_summary(root: &Path, writable: &[PathBuf]) -> String {
     let temp: Vec<PathBuf> = [PathBuf::from("/tmp"), std::env::temp_dir()].iter().filter_map(|p| p.canonicalize().ok()).collect();
     let extra: Vec<String> = writable
         .iter()
-        .filter(|p| p.as_path() != root && p.as_path() != Path::new("/dev/null") && !temp.contains(p))
+        .filter(|p| p.as_path() != root && !DEVICES.iter().any(|d| Path::new(d).canonicalize().is_ok_and(|d| d == **p)) && !temp.contains(p))
         .map(|p| p.display().to_string())
         .collect();
     let mut summary = "the working directory, /tmp and $TMPDIR".to_string();
@@ -273,6 +471,9 @@ pub struct Workspace {
     pub root: PathBuf,
     /// How `bash` runs (Landlock helper, unconfined, or refused).
     pub bash: BashPolicy,
+    /// The review workspace (`gauntlet.agent.review`): the file tools read
+    /// and write through this session's overlay instead of the project.
+    pub overlay: Option<crate::overlay::Overlay>,
     seen: HashMap<PathBuf, u64>,
     undo: Vec<(PathBuf, String, Option<Vec<u8>>)>,
 }
@@ -285,7 +486,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 impl Workspace {
     pub fn new(root: PathBuf, bash: BashPolicy) -> Self {
-        Workspace { root, bash, seen: HashMap::new(), undo: Vec::new() }
+        Workspace { root, bash, overlay: None, seen: HashMap::new(), undo: Vec::new() }
     }
 
     /// Resolve a model-supplied path inside the root (symlinks included).
@@ -308,6 +509,11 @@ impl Workspace {
         }
         if real.components().any(|c| c == Component::ParentDir) || !real.starts_with(&self.root) {
             return Err(format!("{path} is outside the working directory {}", self.root.display()));
+        }
+        // Files the isolated sandbox hides (gauntlet.agent.hide): the file tools
+        // mustn't be a way around it.
+        if self.bash.hides(&real) {
+            return Err(format!("{path} is hidden from the agent (gauntlet.agent.hide)"));
         }
         Ok(real)
     }
@@ -373,15 +579,9 @@ impl Workspace {
             Ok(p) => p,
             Err(e) => return Prepared::error(summary, e),
         };
-        if real.is_dir() {
-            let mut entries: Vec<String> = match std::fs::read_dir(&real) {
-                Ok(dir) => dir
-                    .filter_map(Result::ok)
-                    .map(|e| {
-                        let name = e.file_name().to_string_lossy().to_string();
-                        if e.path().is_dir() { format!("{name}/") } else { name }
-                    })
-                    .collect(),
+        if self.fs_is_dir(&real) {
+            let mut entries: Vec<String> = match self.fs_list(&real) {
+                Ok(list) => list.into_iter().map(|(name, dir)| if dir { format!("{name}/") } else { name }).collect(),
                 Err(e) => return Prepared::error(summary, e.to_string()),
             };
             entries.sort();
@@ -390,7 +590,7 @@ impl Workspace {
             let summary = format!("list {} ({total} entries)", self.shown(&real));
             return Prepared::Done { summary, result: entries.join("\n"), ok: true };
         }
-        let bytes = match std::fs::read(&real) {
+        let bytes = match self.fs_read(&real) {
             Ok(b) => b,
             Err(e) => return Prepared::error(summary, e.to_string()),
         };
@@ -449,10 +649,10 @@ impl Workspace {
             Ok(p) => p,
             Err(e) => return Prepared::error(summary, e),
         };
-        if real.is_dir() {
+        if self.fs_is_dir(&real) {
             return Prepared::error(summary, "that's a directory");
         }
-        let old = match std::fs::read(&real) {
+        let old = match self.fs_read(&real) {
             Ok(bytes) => {
                 match self.seen.get(&real) {
                     None => return Prepared::error(summary, format!("read {path} before changing it")),
@@ -478,11 +678,8 @@ impl Workspace {
 
     /// Write an approved change (keeping the old content for `/undo`).
     pub fn apply(&mut self, change: &Change) -> Result<String, String> {
-        if let Some(dir) = change.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let before = std::fs::read(&change.path).ok();
-        std::fs::write(&change.path, &change.new).map_err(|e| format!("{}: {e}", change.shown))?;
+        let before = self.fs_read(&change.path).ok();
+        self.fs_write(&change.path, change.new.as_bytes()).map_err(|e| format!("{}: {e}", change.shown))?;
         self.seen.insert(change.path.clone(), hash(change.new.as_bytes()));
         self.undo.push((change.path.clone(), change.shown.clone(), before));
         let lines = change.new.lines().count();
@@ -497,11 +694,63 @@ impl Workspace {
     /// other way, e.g. the project memory in the system prompt), so it can
     /// be edited without a `read` first. Paths outside the root are ignored.
     pub fn mark_read(&mut self, path: &Path) {
-        if let (Ok(real), Ok(bytes)) = (path.canonicalize(), std::fs::read(path)) {
+        if let (Ok(real), Ok(bytes)) = (path.canonicalize(), self.fs_read(path)) {
             if real.starts_with(&self.root) {
                 self.seen.insert(real, hash(&bytes));
             }
         }
+    }
+
+    fn fs_read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        match &self.overlay {
+            Some(o) => o.read(path),
+            None => std::fs::read(path),
+        }
+    }
+
+    fn fs_write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        match &self.overlay {
+            Some(o) => o.write(path, bytes),
+            None => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(path, bytes)
+            }
+        }
+    }
+
+    /// Undo a file the agent created: gone from the project, or from the overlay.
+    fn fs_remove(&self, path: &Path) -> std::io::Result<()> {
+        match &self.overlay {
+            Some(o) => o.forget(path),
+            None => std::fs::remove_file(path),
+        }
+    }
+
+    fn fs_is_dir(&self, path: &Path) -> bool {
+        self.overlay.as_ref().map_or_else(|| path.is_dir(), |o| o.is_dir(path))
+    }
+
+    fn fs_list(&self, dir: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        match &self.overlay {
+            Some(o) => o.list(dir),
+            None => Ok(std::fs::read_dir(dir)?.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir())).collect()),
+        }
+    }
+
+    /// Use a session's overlay (or none): the file tools go through it, and
+    /// so does isolated bash (it mounts the same upper dir).
+    pub fn set_overlay(&mut self, overlay: Option<crate::overlay::Overlay>) {
+        if let BashPolicy::Landlock { isolation: Some(plan), .. } = &mut self.bash {
+            plan.overlay = overlay.as_ref().map(|o| (o.upper.clone(), o.work.clone()));
+            if let Some(base) = overlay.as_ref().and_then(|o| o.upper.parent()) {
+                if !plan.keep.iter().any(|k| k == base) {
+                    plan.keep.push(base.to_path_buf());
+                }
+            }
+        }
+        self.overlay = overlay;
     }
 
     /// Revert the last applied change; a description of what happened.
@@ -509,11 +758,11 @@ impl Workspace {
         let (path, shown, before) = self.undo.pop()?;
         self.seen.remove(&path);
         Some(match before {
-            Some(bytes) => match std::fs::write(&path, bytes) {
+            Some(bytes) => match self.fs_write(&path, &bytes) {
                 Ok(()) => format!("restored {shown}"),
                 Err(e) => format!("couldn't restore {shown}: {e}"),
             },
-            None => match std::fs::remove_file(&path) {
+            None => match self.fs_remove(&path) {
                 Ok(()) => format!("removed {shown} (it was created by the agent)"),
                 Err(e) => format!("couldn't remove {shown}: {e}"),
             },
@@ -585,14 +834,114 @@ pub fn allowed(command: &str, allow: &[String]) -> bool {
 
 /// A running bash command: its process group, to kill it.
 pub struct BashHandle {
-    pgid: u32,
+    /// The local process group (none for a command in the VM).
+    pgid: Option<u32>,
     killed: Arc<AtomicBool>,
+    /// For a container: the command that kills it where it really runs.
+    kill_inside: Option<Vec<String>>,
+    /// For the VM: asks its agent to kill the command.
+    stop: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl BashHandle {
     pub fn kill(&self) {
         self.killed.store(true, Ordering::SeqCst);
-        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", self.pgid)]).status();
+        if let Some(stop) = &self.stop {
+            stop();
+        }
+        kill_inside(self.kill_inside.as_deref());
+        if let Some(pgid) = self.pgid {
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status();
+        }
+    }
+}
+
+/// Long output, cut in the middle (the model needs the start and the end).
+fn trimmed(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 2 * BASH_KEEP_LINES {
+        format!(
+            "{}\n… {} lines cut …\n{}",
+            lines[..BASH_KEEP_LINES].join("\n"),
+            lines.len() - 2 * BASH_KEEP_LINES,
+            lines[lines.len() - BASH_KEEP_LINES..].join("\n")
+        )
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
+/// A command in the micro-VM: sent to its agent (booting the VM first if
+/// needed, which shows in the output), with output streamed back. Kill and
+/// timeout ask the agent to kill it.
+fn spawn_vm_bash(
+    command: &str,
+    vm: Arc<crate::vm::Vm>,
+    cwd: &Path,
+    timeout: Duration,
+    mut on_output: impl FnMut(String) + Send + 'static,
+    on_done: impl FnOnce(String) + Send + 'static,
+) -> Result<BashHandle, String> {
+    let killed = Arc::new(AtomicBool::new(false));
+    let current: Arc<std::sync::Mutex<Option<u64>>> = Arc::default();
+    let stop: Arc<dyn Fn() + Send + Sync> = {
+        let (vm, current) = (vm.clone(), current.clone());
+        Arc::new(move || {
+            if let Some(id) = *current.lock().unwrap() {
+                vm.kill(id);
+            }
+        })
+    };
+    let handle = BashHandle { pgid: None, killed: killed.clone(), kill_inside: None, stop: Some(stop.clone()) };
+    let (script, cwd) = (format!("exec 2>&1\n{command}"), cwd.to_path_buf());
+    std::thread::spawn(move || {
+        let env = crate::vm::command_env(&vm.spec);
+        let (id, rx) = match vm.run(&script, &cwd, &env, &mut |s| on_output(s)) {
+            Ok(x) => x,
+            Err(e) => return on_done(format!("can't run it in the VM: {e}")),
+        };
+        *current.lock().unwrap() = Some(id);
+        if killed.load(Ordering::SeqCst) {
+            stop();
+        }
+        let started = Instant::now();
+        let (mut output, mut code, mut timed_out) = (String::new(), None, false);
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(crate::vm::Msg::Out(s)) => {
+                    output.push_str(&s);
+                    on_output(s);
+                }
+                Ok(crate::vm::Msg::Exit(c)) => {
+                    code = Some(c);
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if !timed_out && started.elapsed() >= timeout {
+                        timed_out = true;
+                        stop();
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let head = if timed_out {
+            format!("timed out after {}s (killed)", timeout.as_secs())
+        } else if killed.load(Ordering::SeqCst) {
+            "cancelled by the user (killed)".to_string()
+        } else {
+            code.map_or("the VM stopped".to_string(), |c| format!("exit code {c}"))
+        };
+        let body = trimmed(&output);
+        on_done(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
+    });
+    Ok(handle)
+}
+
+/// Run a container's kill command (see `BashPolicy::spawn_parts`), if any.
+fn kill_inside(argv: Option<&[String]>) {
+    if let Some([program, args @ ..]) = argv {
+        let _ = Command::new(program).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 
@@ -608,22 +957,31 @@ pub fn spawn_bash(
     mut on_output: impl FnMut(String) + Send + 'static,
     on_done: impl FnOnce(String) + Send + 'static,
 ) -> Result<BashHandle, String> {
+    if let BashPolicy::Vm(vm) = policy {
+        return spawn_vm_bash(command, vm.clone(), cwd, timeout, on_output, on_done);
+    }
     // Merge stderr into stdout so the output stays in order.
-    let mut child = policy
-        .command(&format!("exec 2>&1\n{command}"))?
+    let (mut command, inside) = policy.spawn_parts(&format!("exec 2>&1\n{command}"))?;
+    // One pipe for stdout and stderr, so messages from the wrappers (the
+    // sandbox helper, podman) land in the output too, not on the terminal.
+    let (mut stdout, writer) = std::io::pipe().map_err(|e| format!("can't create a pipe: {e}"))?;
+    let writer_err = writer.try_clone().map_err(|e| format!("can't create a pipe: {e}"))?;
+    let mut child = command
         .current_dir(cwd)
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(writer)
+        .stderr(writer_err)
         .process_group(0)
         .spawn()
         .map_err(|e| format!("can't start bash: {e}"))?;
+    // Our copies of the write end must go, or reading would never see EOF.
+    drop(command);
     let pgid = child.id();
     let killed = Arc::new(AtomicBool::new(false));
-    let handle = BashHandle { pgid, killed: killed.clone() };
-    let mut stdout = child.stdout.take().expect("piped");
+    let handle = BashHandle { pgid: Some(pgid), killed: killed.clone(), kill_inside: inside.clone(), stop: None };
     std::thread::spawn(move || {
         let started = Instant::now();
         let done = Arc::new(AtomicBool::new(false));
@@ -634,6 +992,7 @@ pub fn spawn_bash(
                 while !done.load(Ordering::SeqCst) {
                     if started.elapsed() >= timeout {
                         timed_out.store(true, Ordering::SeqCst);
+                        kill_inside(inside.as_deref());
                         let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status();
                         return;
                     }
@@ -655,17 +1014,7 @@ pub fn spawn_bash(
         let status = child.wait();
         done.store(true, Ordering::SeqCst);
         let text = String::from_utf8_lossy(&output).to_string();
-        let lines: Vec<&str> = text.lines().collect();
-        let body = if lines.len() > 2 * BASH_KEEP_LINES {
-            format!(
-                "{}\n… {} lines cut …\n{}",
-                lines[..BASH_KEEP_LINES].join("\n"),
-                lines.len() - 2 * BASH_KEEP_LINES,
-                lines[lines.len() - BASH_KEEP_LINES..].join("\n")
-            )
-        } else {
-            text.trim_end().to_string()
-        };
+        let body = trimmed(&text);
         let head = if timed_out.load(Ordering::SeqCst) {
             format!("timed out after {}s (killed)", timeout.as_secs())
         } else if killed.load(Ordering::SeqCst) {
@@ -734,6 +1083,45 @@ mod tests {
         assert!(!ok && result.contains("outside"), "{result}");
         let (_, ok) = done(run(&mut w, "read", json!({ "path": "a.txt" }), Mode::Manual));
         assert!(ok);
+    }
+
+    #[test]
+    fn file_tools_refuse_files_the_isolated_sandbox_hides() {
+        let mut w = workspace(&[(".env", "API_KEY=secret"), (".env.example", "API_KEY="), ("app/.env.local", "x")]);
+        let plan = crate::isolate::Plan { project: w.root.clone(), hide: vec![".env".into(), ".env.*".into()], ..Default::default() };
+        w.bash = BashPolicy::Landlock { exe: "g".into(), writable: vec![], abi: 7, hardening: Hardening::default(), isolation: Some(plan) };
+        for path in [".env", "app/.env.local"] {
+            let (result, _) = done(run(&mut w, "read", json!({ "path": path }), Mode::Manual));
+            assert!(result.contains("hidden from the agent"), "{path}: {result}");
+            let (result, _) = done(run(&mut w, "write", json!({ "path": path, "content": "x" }), Mode::Auto));
+            assert!(result.contains("hidden from the agent"), "{path}: {result}");
+        }
+        let (result, _) = done(run(&mut w, "read", json!({ "path": ".env.example" }), Mode::Manual));
+        assert!(result.contains("API_KEY="), "{result}");
+        // Without isolation nothing is hidden.
+        w.bash = BashPolicy::Unconfined;
+        let (result, _) = done(run(&mut w, "read", json!({ "path": ".env" }), Mode::Manual));
+        assert!(result.contains("API_KEY=secret"), "{result}");
+    }
+
+    #[test]
+    fn isolation_plan_keeps_the_project_and_toolchains_not_temp_dirs() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join("gauntlet-plan-root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut hardening = Hardening { isolate: true, connect: Some(vec![]), ..Hardening::default() };
+        let settings = |hardening: Hardening| AgentSettings { root: root.clone(), mode: Mode::Auto, allow: Vec::new(), sandbox: true, writable: Vec::new(), hardening, review: false, podman: None, vm: None };
+        let plan = settings(hardening.clone()).isolation(&root, &[root.clone(), PathBuf::from("/tmp").canonicalize().unwrap()]).unwrap().unwrap();
+        assert_eq!(plan.project, root);
+        assert!(plan.keep.contains(&root));
+        assert!(!plan.keep.iter().any(|p| p == Path::new("/tmp") || *p == std::env::temp_dir().canonicalize().unwrap()), "{:?}", plan.keep);
+        assert_eq!(plan.hide, [".env", ".env.*"]);
+        assert_eq!(plan.net, crate::isolate::Net::Empty, "network = none: an empty network namespace");
+        hardening.connect = None;
+        assert_eq!(settings(hardening.clone()).isolation(&root, &[]).unwrap().unwrap().net, crate::isolate::Net::Shared);
+        hardening.hosts = Some(vec!["crates.io".into()]);
+        assert!(matches!(settings(hardening.clone()).isolation(&root, &[]).unwrap().unwrap().net, crate::isolate::Net::Proxy(_)));
+        hardening.isolate = false;
+        assert!(settings(hardening).isolation(&root, &[]).unwrap().is_none());
     }
 
     #[test]
@@ -819,12 +1207,46 @@ mod tests {
             exe: PathBuf::from("gauntlet"),
             writable: vec![root.clone(), tmp.clone(), PathBuf::from("/dev/null"), extra],
             abi: 5,
+            hardening: Hardening::default(),
+            isolation: None,
         };
         let prompt = system_prompt(Mode::Manual, &root, &policy);
         assert!(prompt.contains("write only in the working directory, /tmp and $TMPDIR, plus /home/me/.cargo."), "{prompt}");
         assert!(!prompt.contains(&format!("{},", tmp.display())), "temp dir path leaked: {prompt}");
         assert!(prompt.contains("Today is ") && prompt.contains(std::env::consts::ARCH));
         assert!(prompt.contains("unless its full contents are already in this prompt"));
+    }
+
+    #[test]
+    fn sandbox_allows_ptys_but_the_prompt_doesnt_list_them() {
+        let root = std::env::temp_dir().canonicalize().unwrap();
+        let settings = AgentSettings { root: root.clone(), mode: Mode::Manual, allow: Vec::new(), sandbox: true, writable: Vec::new(), hardening: Hardening::default(), review: false, podman: None, vm: None };
+        match settings.bash_policy() {
+            BashPolicy::Landlock { ref writable, .. } => {
+                for dev in ["/dev/null", "/dev/ptmx", "/dev/pts"] {
+                    let dev = PathBuf::from(dev).canonicalize().unwrap();
+                    assert!(writable.contains(&dev), "{dev:?} missing from {writable:?}");
+                }
+                let prompt = system_prompt(Mode::Manual, &root, &settings.bash_policy());
+                assert!(!prompt.contains("/dev/"), "{prompt}");
+            }
+            // A kernel without Landlock: nothing to check.
+            BashPolicy::Unavailable(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn agents_are_told_to_search_with_rg_when_it_exists() {
+        let root = PathBuf::from("/work");
+        let manual = system_prompt(Mode::Manual, &root, &BashPolicy::Unconfined);
+        let plan = system_prompt(Mode::Plan, &root, &BashPolicy::Unconfined);
+        let bash = schemas(Mode::Auto).into_iter().find(|s| s["function"]["name"] == "bash").unwrap();
+        let description = bash["function"]["description"].as_str().unwrap().to_string();
+        // Plan mode has no bash, so no search advice there.
+        assert!(!plan.contains("Search with rg"));
+        assert_eq!(manual.contains("Search with rg (ripgrep), not grep or find"), has_rg(), "{manual}");
+        assert_eq!(description.ends_with("Search with rg (ripgrep), not grep or find."), has_rg(), "{description}");
     }
 
     #[test]

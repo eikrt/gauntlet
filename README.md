@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.svg" alt="gauntlet logo" width="220">
+</p>
+
 # gauntlet
 
 A terminal chat and test harness for local LLMs, written in Rust and
@@ -9,6 +13,42 @@ thinking stream in. With `gauntlet.agent` set it's a coding agent that reads,
 edits and runs commands in your project, in manual, auto or plan mode. Tasks — prompts or scripted conversations, optionally with
 tools backed by Lua handlers, checked against `expect` and logged to JSONL —
 are a secondary view (ctrl+t) and the `--plain` / `report` commands.
+
+> [!WARNING]
+> **Don't trust the sandbox blindly.** gauntlet runs agent commands under a
+> Landlock sandbox, but it's a safety net, not a security boundary you can rely on:
+>
+> - By default it doesn't restrict **reading**: agents can read everything you
+>   can (SSH keys, browser profiles, other projects), and network access is
+>   **unrestricted**, so they can send what they read anywhere. Secret-looking
+>   environment variables are removed, but secrets in readable files aren't.
+> - The stricter settings are opt-in and have limits. `reads = "project"`
+>   still leaves the project and temp dirs readable. `isolate = true` empties
+>   your home, makes `/tmp` private and hides `.env` files, but the project's
+>   other files stay readable, and `/run/user/<uid>` (e.g. the D-Bus socket)
+>   is still there. `network` limits connections by port, or with `isolate`
+>   by host through a proxy, and an allowed host can still receive whatever
+>   the agent sends it. The Podman and VM backends (`sandbox = "podman"` or
+>   `"vm"`) see only the project, but still run with your project's files and
+>   whatever network you give them, and a VM or container can have bugs too.
+> - In **auto** mode and in **`/team`**, agents run commands without asking you.
+> - Your config (`gauntlet.lua`, the session config) and its tool handlers run
+>   **unsandboxed**, with your privileges. Modules run restricted, but one you
+>   approve (`--! needs: exec`, `files`, …) can do what it asked for outside
+>   the sandbox, so only approve ones you trust. The agent can write the
+>   config file; gauntlet won't reload it by itself then, but check changes
+>   before `/reload`.
+> - With `sandbox = false` there's no sandbox at all. (On a kernel without
+>   Landlock, bash is refused rather than run unsandboxed.) Older kernels
+>   enforce fewer restrictions.
+> - Models make mistakes and can be steered by text they read (prompt injection
+>   from files, web pages or tool output).
+>
+> For anything you care about, use the strongest backend you can (`sandbox =
+> "vm"`, or `"podman"`), or run gauntlet itself in a VM or as a separate user
+> with nothing valuable to read. Keep secrets out of reach, prefer manual mode,
+> and review changes before you keep them (`review = true`, or git). Use it at your
+> own risk; see the [license](LICENSE).
 
 ```sh
 # start the model server (llama-server --alias qwen4-35b-a3b --port 8081 ...)
@@ -22,16 +62,56 @@ cargo run -- report            # task × model summary of results/*.jsonl
 ## Chat
 
 Enter sends; alt+enter, shift+enter (in terminals that report it) or ctrl+j
-add a line; pasting multi-line text works. ↑/↓ recall earlier prompts. Esc
+add a line; pasting multi-line text works. ↑/↓ recall earlier prompts, including
+ones from earlier (closed) sessions in the same directory. Esc
 stops a reply mid-stream, tab switches model, shift+tab the agent mode, ctrl+o shows or hides
 thinking, pgup/pgdn scroll, ctrl+u / ctrl+w delete the line / a word, ctrl+c
 clears the prompt or quits.
 
-Commands: `/help`, `/clear` (new conversation), `/model [name]`, `/system
-[text]` (`/system -` resets it), `/tools`, `/mode`, `/undo`, `/resume`, `/memory`, `/remember`, `/tasks`, `/quit`. Defaults come
+The bottom line shows the model, its server and how full the context is, e.g.
+`ctx 12.3k/131k 9%`: tokens in the conversation (prompt + reply of the last
+request) against the server's context window (llama.cpp's `/props` `n_ctx`).
+It turns yellow at 60% and red at 85%; a resumed session shows `–` until the
+next reply.
+
+Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
+picker; type to filter, enter picks), `/system
+[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/undo`, `/resume`, `/compact`, `/wtree`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
 from `gauntlet.chat = { system, max_tokens = 4096, temperature = 0.7,
-max_turns = 8, tools }`. Chat requests go ahead of queued task runs (after a
+max_turns, auto_compact = 0.8, tools }` (`max_turns`: requests per prompt, 50 with the agent, 8 without). Chat requests go ahead of queued task runs (after a
 run already in progress). Chat isn't written to the results files.
+
+### Usage dashboard
+
+ctrl+t cycles the views: chat → team (when agents are running) → tasks →
+usage → chat. `/usage` opens the dashboard directly. It shows the tokens used
+since launch: requests, prompt, output and total tokens and time for the main
+chat (and its compactions), each background agent (with its status) plus a
+team total, each task, and per model. The context column is the live context
+size of the main chat and of each agent. Failed requests show as `+N✗`;
+cancelled ones aren't counted. Prompt tokens add up every resent turn, so
+they are what a hosted API bills. The cost column uses each model's `price`
+(see Hosted models); `–` means no price, and a `+` means part of the total
+is unpriced. The default `gauntlet.lua` has December 2026 list prices for
+all its hosted models.
+
+### Compaction
+
+`/compact [focus]` asks the model to summarize the older part of the
+conversation and replaces it with that summary, keeping the latest exchange
+word for word (`focus` adds instructions, e.g. `/compact keep the API
+details`). It also happens automatically once the context reaches
+`gauntlet.chat.auto_compact` (default `0.8`, i.e. 80% of the window; `false`
+turns it off):
+
+- before sending your next prompt, and
+- between the turns of a long agent run, which then carries on with the
+  summary plus its current tool turn. This keeps big tasks from running into
+  the context limit.
+
+The summary shows in the transcript as a `compact` step (Esc cancels it,
+leaving the conversation as it was). The transcript above stays visible, but
+the model only sees the summary from then on, and so does a resumed session.
 
 ### Sessions
 
@@ -50,6 +130,74 @@ A resumed session brings back the conversation the model sees (prompts,
 replies, tool calls and their results) and the transcript built from it.
 Thinking text, timing stats, diffs, the agent's `/undo` history and session
 approvals ("always allow") aren't saved.
+
+### Session config (`/config`)
+
+`/config` opens this session's config overrides in `gauntlet.editor`
+(default `"vim"`; e.g. `gauntlet.editor = "code --wait"`), with the TUI
+suspended. The file is Lua that runs right after `gauntlet.lua`, so anything
+it sets in `gauntlet` overrides the config for this session only:
+
+```lua
+gauntlet.chat = gauntlet.chat or {}
+gauntlet.chat.temperature = 0.2
+gauntlet.chat.system = "Answer in Finnish."
+gauntlet.team_models = { designer = "opus-5", developer = "sonnet-5" }
+```
+
+A new file starts as a template listing the current values, commented out.
+Saving and quitting the editor applies it (like a config reload), and editing
+the file elsewhere is picked up too. If it has an error, the message names the
+line and the previous settings stay. It can't define tasks. It's saved next to
+the session as `<id>.lua`, outside the project, so the sandboxed agent can't
+change it. `/resume` brings a session's overrides back, and `/clear` starts a
+new session without them.
+
+### Automatic system prompts
+
+`gauntlet.prompts` picks a system prompt from `prompts/` for each prompt you
+send and keeps it through that reply's tool calls. The status line shows the
+pick and how it was made, e.g. `◆ agent-default+debugger (rule)`. The default
+`gauntlet.lua` turns it on:
+
+```lua
+local prompts = dofile("prompts/init.lua")
+gauntlet.prompts = {
+    router  = "dmodel",           -- "lua" | "llm" | "hybrid" | "dmodel"| "llm" | "hybrid"
+    -- router_model = "gemini-3.5-flash-lite",
+    load    = prompts.load,       -- name -> text
+    pick    = dofile("prompts/select.lua"),   -- function(ctx) -> { names } | nil
+    default = { "agent-default" },
+    catalog = prompts.catalog(),  -- { { name, when } } for the model router
+}
+```
+
+- **`router = "lua"`** runs only the `pick` rules. It's instant and free.
+- **`router = "llm"`** asks a model to choose from `catalog` before every prompt. That's one extra request per prompt, on `router_model` or the chat's model. A local thinking model can take 10–20 s for it.
+- **`router = "hybrid"`** runs the rules first and asks the model only when they return nil.
+- **`router = "dmodel"`**, the default, also runs the rules first. When they return nil, a decision model classifies the prompt as one catalog name or "none". On a llama.cpp server the request turns thinking off and uses a grammar that allows only those answers. It takes about 1.2 s on qwen4-35b-a3b. A "none" answer falls back to the rules' default for the mode, such as `pair-programmer` in manual mode.
+
+On the 86 labelled prompts in `prompts/routes.tsv`, measured on qwen4-35b-a3b on 2026-12-11:
+
+| Router | Right | Time per decision |
+|---|---|---|
+| Rules alone | 35% | under 1 ms |
+| Model, unconstrained, thinking off | 65% | about 1.4 s |
+| `dmodel` | 94% | about 1.2 s |
+
+The same person wrote the labels and the catalog descriptions, so expect somewhat less on real prompts.
+
+`pick(ctx)` gets the prompt `text`, `mode`, `model`, `local_model`,
+`context_size`, `turn`, the `previous` pick, `can_route` (a nil would go to
+the router) and `routed` (the router's choice, to combine with a base prompt).
+The default rules in `prompts/select.lua` pick `debugger` for failures,
+`reviewer` for reviews, `planner` or `codebase-guide` in plan mode, and so on.
+Changing the mode re-runs the rules for the current prompt.
+
+`/prompt` shows the pick, `/prompt reviewer+concise` pins a combination, and
+`/prompt auto` goes back to automatic. `/system <text>` overrides all of it.
+Without `gauntlet.prompts`, `gauntlet.chat.system` is used as is. Router
+requests appear as "prompt router" in `/usage`.
 
 ### Project memory
 
@@ -80,7 +228,9 @@ tools:
 - `edit` — replace an exact snippet; it must match once (or `replace_all`).
 - `write` — create a file or replace one.
 - `bash` — a one-off `bash -c` in that directory (timeout 120 s by default, 600 max),
-  output streamed into the transcript.
+  output streamed into the transcript. When `rg` (ripgrep) is on `PATH`, the system prompt
+  and the tool description tell the agent to search with it instead of `grep`
+  or `find` (it skips .gitignored files and is much faster).
 
 The file tools can't leave the working directory (symlinks included); `bash`
 starts there and can only write there (and in temp dirs), see the sandbox below. The agent must `read` a file
@@ -101,30 +251,414 @@ Shift+Tab cycles the mode, shown under the prompt:
 command. Esc during a command kills its whole process group.
 `/mode [manual|auto|plan]` sets the mode by name.
 
-### Bash sandbox (Landlock)
+### Modules (`modules/`)
 
-`bash` runs under [Landlock](https://docs.kernel.org/userspace-api/landlock.html),
-the kernel's unprivileged sandboxing (Linux 5.13+, enabled in most distro
-kernels). gauntlet re-runs itself as a small helper (`gauntlet __sandbox
---write <dir>… -- bash -c …`) that restricts itself and then starts bash, so
-the command and everything it spawns can:
+Slash commands can be written in Lua. Every `modules/*.lua` next to the config
+file is loaded after the config (and reloaded with it); `gauntlet.modules =
+false` turns them off, `gauntlet.modules = { "wtree" }` picks some. A module
+(or the config itself) registers commands:
 
-- **read and execute** anything you can,
-- **write only** in the working directory, `/tmp` and `$TMPDIR`, `/dev/null`,
-  and any `writable` directories you add (symlinks don't help it escape).
+```lua
+gauntlet.command("hello", {
+    usage = "/hello <name>",
+    description = "say hello",
+    run = function(arg, app)
+        local r = gauntlet.exec({ "date", "+%H:%M" })   -- { ok, code, stdout, stderr }
+        app.info("hello " .. arg .. ", it's " .. r.stdout)
+    end,
+})
+```
+
+`app` describes the app (`app.cwd`, `app.root` (the agent's root, nil without
+the agent), `app.agent`, `app.busy`, `app.model`, `app.mode`, `app.data_dir` (the
+per-directory data folder, outside the project), `app.agents` (`{ name, status }`
+each)) and acts on it.
+Actions take effect, in order, when `run` returns:
+
+| | |
+|---|---|
+| `app.info(text)` | a line in the transcript |
+| `app.send(prompt)` | send a prompt as if typed |
+| `app.clear()` | start a fresh conversation |
+| `app.set_root(path, { writable = {...} })` | point the agent (file tools and bash sandbox) at another directory; `nil` restores it |
+| `app.badge(text)` | a label in the status line; `nil` removes it |
+| `app.spawn(name, { prompt?, system, tools, mode, model?, max_turns })` | start a background agent (see below); `model` is a `gauntlet.models` name, otherwise it follows the chat's model; `max_turns` defaults to `gauntlet.chat.max_turns` |
+| `app.set_model(name \| nil, model \| nil)` | put one agent (nil: all) on a model (nil: the chat's again) |
+| `app.models` | the `gauntlet.models` names; `app.agents[i].model` is each agent's |
+| `app.stop(name)` / `app.dismiss()` | stop one (or, with `nil`, all) background agents / stop and remove them all |
+| `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels |
+
+Usable anywhere, including tool handlers: `gauntlet.wake(name, text)` gives a
+background agent a message (it starts working if idle, otherwise it gets it
+at its next turn), `gauntlet.post(text)` shows a line in the chat,
+`gauntlet.board({ { title, items = { "line\nmore lines" } }, ... })` shows a
+board of columns at the top of the Team view (`nil` hides it),
+`gauntlet.progress(done, total, unit?)` shows a progress bar under the Team
+view's agent list (a green check once `done` reaches `total`; `nil` hides it), and
+`gauntlet.json.encode/decode` convert between Lua values and JSON.
+
+**Background agents** (`app.spawn`) each have their own conversation, the
+built-in read/write/edit/bash tools in the agent's working directory (same
+Landlock sandbox), plus the Lua `tools` you give them (same format as chat
+tools; handlers can close over per-agent state). Without a `prompt` an agent
+starts idle and its first `gauntlet.wake` starts it. They never ask for approval
+(`mode = "auto"`, the default) or only read (`mode = "plan"`). Their requests
+queue behind the chat's. When there are any, ctrl+t opens the Team view: the
+agents with their status and model, and the selected one's live transcript
+(j/k select, `/` or m picks its model, b shows or hides the board,
+pgup/pgdn scroll, x stops it, esc back).
+
+`gauntlet.exec(argv, { cwd = dir })` runs a program and waits for it. Module
+code runs in the app itself, unsandboxed, like the config: only add modules
+you trust. Errors in a module stop the config from loading (and are shown on
+reload); a module can't take a built-in command's name. `/help` and the `/`
+hints list module commands.
+
+**Permissions.** Modules run in a restricted Lua: the safe parts of the
+standard library and gauntlet's API, but no `io`, `os.execute`/`remove`/
+`rename`/`getenv`, `require` or `debug`, and `load` only for text in the same
+restricted environment. A module that needs more says so in a header line:
+
+```lua
+--! needs: files, exec
+```
+
+`files` gives `io` and `os.remove`/`rename`/`tmpname`, `exec` gives
+`gauntlet.exec`, `env` gives `os.getenv`, and `workspace` gives `app.set_root`.
+A module that needs anything only runs after you approve it. Until then its
+commands are placeholders that ask ("allow team.lua? it wants: files, exec").
+The approval is pinned to the module's exact content, so any change asks
+again. Approvals are kept in gauntlet's data folder
+(`~/.local/share/gauntlet/module-approvals.json`), where the sandboxed agent
+can't write. `/modules` lists the modules, what they need and whether they run.
+The shipped `/team` and `/wtree` ask once. `gauntlet.lua` and the session
+config are yours, and stay fully trusted.
+
+The agent can write the project, and the config usually lives there. So when
+`gauntlet.lua` or `modules/` change somewhere the agent could have written,
+gauntlet doesn't reload on its own: it tells you, and `/reload` (or R in the
+tasks view) applies the change once you've checked it.
+
+### Teams (`/team`, a module)
+
+`modules/team.lua` spawns one agent per step of a plan; the agents coordinate
+by "mini email". Type the plan with one step per line (alt+enter between
+lines); `name: task` names an agent, otherwise they're `step1`, `step2`, …:
+
+```
+/team parser: Write the expression parser in src/parse.rs
+tests: Write tests for the parser once parser mails you
+docs: Document the syntax in README.md
+```
+
+Each agent gets the whole plan, its own step, its teammates' names and two
+tools: `send_message(to, subject, body)` (to a teammate, `all`, or `user`, which
+is you) and `read_inbox()`. Mail wakes the recipient with the message, even
+when it's idle, so an agent whose step depends on another just waits for its
+email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1●`
+(working / idle); ctrl+t shows them working.
+
+- `/team default [goal]` (or a bare `/team` when no team is running) starts a
+  ready-made team for one goal: `designer` (works out the design and mails
+  it), `scrummaster` (turns the design into tasks on the board and keeps it
+  current), `developer` (implements its tasks, fixes reported bugs), `tester`
+  (writes and runs automated tests) and `driver` (uses the result by hand,
+  e.g. runs the CLI or drives a TUI in tmux). Layouts live in the `LAYOUTS`
+  table in `modules/team.lua`. Without a goal, `designer` asks you for it by
+  mail; answer with `/team say designer <goal>`.
+- **How many of each:** `/team default` first shows a form with one count per
+  role (↑↓ pick a role, ←→ or -/+ or digits change it, enter starts, esc
+  cancels). Up to 8 developers, testers and drivers, one designer, and zero
+  or one scrummaster (zero means no board). A role with several members
+  becomes `developer-1`, `developer-2`, …; mail to `developer` (or
+  `/team say developer …`) reaches all of them, and the scrummaster splits
+  their tasks so they don't edit the same files. With a role at zero, whoever
+  waited for it waits for what it would have waited for (no scrummaster: the
+  developers start on the designer's mail). `gauntlet.team_counts = {
+  developer = 3 }` sets the form's defaults.
+- **Board mode:** the same form has a `board` choice for how developers,
+  testers and drivers treat the scrummaster's board (default
+  `gauntlet.team_board`, else `strict`):
+  - `follow`: work only on their own board tasks, plus small direct requests
+    (a bug report on their task), which they tell the scrummaster about. With
+    no task assigned they say so and stop, instead of spending tokens
+    exploring or coding "just in case".
+  - `strict` (the default): board tasks only. A teammate's request to do
+    something else gets a reply to take it to the scrummaster, and bug
+    reports go to the scrummaster, which turns every piece of work into a
+    task. Messages from you still override this.
+  - `ignore`: the board only tracks; they work on their part as they see fit.
+
+  The mode shows in `/team board`. Hand-written plans and teams without a
+  scrummaster don't use it.
+- **Which model for each:** after the counts, a second form lists every member
+  (`developer-1`, `developer-2`, …) with its model: "chat's model" or any of
+  `gauntlet.models`. ←/→ cycle through them, typing part of a name jumps to
+  it (`son` → a Sonnet), and enter starts the team. Defaults come from
+  `gauntlet.team_models` (per role). With only one model configured, this
+  step is skipped.
+- **Task board:** a team with a `scrummaster` step has a board of tasks in
+  TODO, INPROGRESS, BLOCKED and DONE (`board.json` next to the mailbox).
+  Everyone can `read_board()`, but only the scrummaster changes it
+  (`board_add`, `board_move`). The others email it when one of their tasks
+  changes state (`#3 → DONE: …`), so their updates can't overwrite each
+  other; it confirms, and tells whoever a finished task unblocks. When all
+  tasks are DONE (or one needs a human), it mails you the board.
+  Each task has story points, the scrummaster's estimate of how much time
+  it takes (1, 2, 3, 5, 8, 13; `board_move` can re-estimate).
+  The Team view (ctrl+t) shows it above the transcript as four columns,
+  updated on every change (b cycles compact → full height, replacing the
+  transcript → hidden), and the story points done / total as
+  a progress bar at the bottom of the agent list, which turns into a green
+  "✔ all N story points done" when every task is DONE (silently: no bell or
+  notification). `/team board` shows it in the chat;
+  `/team clear` archives it with the
+  mailbox.
+- While a team is running, `/team` lists the agents, the latest mail and the
+  board counts; `/team mail [name]` shows the mailbox.
+- `/team say <name|all> <text>` emails agents from you.
+- Models: agents use the chat's model unless given their own. Write a step as
+  `name@model: task` (a `gauntlet.models` name, e.g. `review@opus-5: Review
+  it`), set `gauntlet.team_models = { designer = "opus-5", scrummaster =
+  "haiku-4.5", developer = "sonnet-5", tester = "haiku-4.5" }` in the config
+  for `/team default`, or
+  switch while they run: in the Team view (ctrl+t), select the agent and press
+  `/` (or m) for a model picker, or use `/team model <name|all> <model>`
+  (`chat` goes back to following the chat's model). A switch applies from
+  the agent's next request. An unknown model stops the team before anyone is
+  spawned. `/team`, the Team view and the usage dashboard show who runs on
+  what.
+- `/team stop [name]` stops one agent or all; `/team clear` stops and removes
+  them and archives the mailbox.
+
+The mailbox is a JSON-lines file in gauntlet's per-directory data folder
+(next to the saved sessions), outside the project, so the sandboxed agents
+can't edit it. Team agents don't ask for approval (Landlock still confines
+them), and only read when the chat is in plan mode. They share the model
+server: they run in parallel up to its slot count (see "Parallel requests").
+
+### Worktrees (`/wtree`, a module)
+
+`modules/wtree.lua` runs a prompt on its own git branch in its own checkout,
+so the main checkout stays untouched until you decide to keep the result:
+
+1. `/wtree <prompt>` creates a worktree from the current HEAD at
+   `.gauntlet/worktrees/<name>` on branch `gauntlet/<name>` (`/.gauntlet/` is
+   added to `.git/info/exclude`, so it never shows up as changes).
+2. The chat switches to it with a fresh conversation and runs the prompt. The
+   agent's file tools and bash work only in the worktree (bash may also write
+   the repository's `.git`, so it can commit). The status line shows `⎇ name`.
+3. `/wtree merge` commits anything left uncommitted (the prompt is the commit
+   message), merges the branch into the branch checked out in the main
+   directory (`--no-ff`), removes the worktree and branch, and returns to the
+   main checkout. If the merge conflicts, it's aborted (nothing changes) and
+   the worktree is kept.
+
+Also: `/wtree` lists worktrees with their commits and uncommitted changes,
+`/wtree leave` returns to the main checkout without merging, `/wtree enter
+<name>` goes back into one, and `/wtree drop [name]` deletes one, branch and
+all. Needs the agent and a git repository with at least one commit.
+
+### Parallel requests
+
+gauntlet sends as many requests at once as the model server has slots (for
+llama-server, `-np` / `--parallel`, read from its `/props`; the status line
+shows e.g. `2/4 slots`). Team agents, your chat and its compaction share them;
+your chat's requests still go first. `gauntlet.parallel = N` overrides the
+limit (for every server); `1` restores one-at-a-time.
+
+Benchmark tasks still run one at a time among themselves, so their timings
+stay comparable, but a team or chat running beside them shares the server and
+slows them: for clean numbers, run tasks alone (or with `--plain`).
+
+Parallel requests pay off when replies are long: generation is limited by
+memory bandwidth, and llama.cpp serves 4 streams together much faster than
+one after another (measured on qwen4-35b-a3b: about 51 tok/s total vs 17).
+Reading prompts is compute-bound and doesn't speed up, so for many short
+agent turns (mostly prompt processing) the total time stays about the same;
+the gain there is that agents and your chat no longer wait in one line.
+
+**Slot pinning.** Each conversation (your chat, each team agent, compaction,
+the tasks) is sent back to the llama.cpp slot it used last (`id_slot`), when
+that slot is free. A slot's prompt cache still holds the conversation so far,
+so only the new part is read; reading prompts is the slow part on local
+hardware (measured: a 2.2k-token prompt took 9 s fresh, 0.6 s on the same
+slot again). When its slot is busy, a request takes another free one instead
+of waiting. llama.cpp already prefers the slot whose cache matches best, so
+with no more conversations than slots the difference is small (team runs
+measured about the same with and without); pinning guarantees it when
+conversations outnumber slots or share long identical prompt openings (team
+agents share their instructions and plan). It's used only when the server
+reports its slot count (llama.cpp); `gauntlet.slot_pinning = false` turns it
+off.
+
+### Bash sandbox (Landlock + seccomp)
+
+See the [warning at the top](#gauntlet): the sandbox narrows what a command can
+*change*, and optionally where it can *connect*, but not what it can *read*, so
+it doesn't make running an agent safe on its own.
+
+`bash` runs through a small helper (`gauntlet __sandbox --write <dir>… [--net …]
+[--limit …] -- bash -c …`): gauntlet re-runs itself, the helper restricts
+itself, then starts bash, so the command and everything it spawns:
+
+- **can read and execute** anything you can, or, with `reads = "project"`, only
+  the project, the writable paths, system directories (`/usr`, `/etc`, `/nix`,
+  `/proc`, …) and the toolchain parts of your home directory (`~/.rustup`,
+  `~/.cargo/bin` and its registry, `~/.gitconfig`, npm's cache, …, but not
+  credential files like `~/.cargo/credentials.toml` or `~/.npmrc`), plus your
+  `readable` paths. `~/.ssh`, browser profiles, other projects and the rest of
+  `~/.config` become unreadable. Other processes' environments
+  (`/proc/<pid>/environ`) are hidden in either mode;
+- **can write only** in the working directory, `/tmp` and `$TMPDIR`,
+  `/dev/null`, the pty devices `/dev/ptmx` and `/dev/pts` (so tmux and other
+  programs that need a terminal work), and any `writable` directories you add
+  (symlinks don't help it escape) —
+  [Landlock](https://docs.kernel.org/userspace-api/landlock.html), Linux 5.13+;
+- **can connect** over TCP only to the ports you allow, if you set `network`
+  (Landlock ABI 4, Linux 6.7+). Landlock can't tell hosts apart, so the ports
+  apply to localhost too; UDP (e.g. DNS) isn't affected;
+- **can't signal or reach (via abstract unix sockets) processes outside the
+  sandbox** (Landlock ABI 6, Linux 6.12+; skipped on older kernels);
+- **can't use system calls a coding agent has no use for** (seccomp): mounting,
+  loading kernel modules, keyrings, BPF, perf, kexec, swap, reboot,
+  `open_by_handle_at`, `userfaultfd`, and the `TIOCSTI`/`TIOCLINUX` ioctls that
+  type into a terminal. So the pty access lets a command print on your other
+  terminals, but not type into them. These fail with "Operation not
+  permitted";
+- **runs with resource limits:** by default 1 hour of CPU time per process,
+  16 GiB per file written, no core dumps;
+- **doesn't see your secrets in its environment:** variables that look like
+  credentials are removed before it starts. That covers names containing
+  `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIALS`, `AUTH`, … (e.g.
+  `OPENAI_API_KEY`, `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY`), plus
+  `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `XAUTHORITY` and
+  `DBUS_SESSION_BUS_ADDRESS`. Keys gauntlet reads from `.env` never enter
+  its environment in the first place.
+- **with `isolate = true`, runs in its own namespaces** (unprivileged user
+  namespaces; set up by the helper before Landlock):
+  - your **home directory is empty** apart from the project, writable dirs,
+    the toolchain dirs (as for `reads = "project"`) and `readable` paths, so
+    `~/.ssh`, browser profiles and other projects aren't even there;
+  - **`/tmp` is private** and starts empty for every command (`TMPDIR` points
+    at it), so other programs' temp files are invisible and nothing in `/tmp`
+    survives to the next command;
+  - **secret files in the project read as empty:** `hide` patterns (default
+    `.env` and `.env.*`; never `*.example`, `*.sample`, `*.template`) get
+    `/dev/null` mounted over them, and the agent's read/write/edit tools
+    refuse them too. Writes through bash go nowhere; the real file is
+    untouched;
+  - **other processes are invisible:** the command is PID 1 of its own PID
+    namespace, with its own `/proc`;
+  - `network = "none"` puts it in an **empty network namespace** (no TCP,
+    UDP or DNS), and `network = { hosts = { "crates.io", "*.github.com" } }`
+    routes HTTP(S) through a **proxy in gauntlet that only allows those
+    hosts** (`*.x` means subdomains of x, not x itself; ports 443 and 80).
+    `HTTPS_PROXY`/`HTTP_PROXY` are set, so curl, git, cargo, npm and pip use
+    it; other hosts get a 403 explaining why, and ssh or raw TCP don't work.
 
 ```lua
 gauntlet.agent = {
-    writable = { "~/.cargo" },   -- e.g. so cargo can fetch new crates
-    sandbox  = false,            -- opt out: bash runs unconfined, as you
+    writable = { "~/.cargo" },     -- e.g. so cargo can fetch new crates
+    network  = "web",              -- "all" (default), "web" (80, 443), "none", or { 443, 5432 }
+    reads    = "project",          -- "all" (default) or "project": see above
+    readable = { "~/.config/mytool" }, -- extra paths to read with reads = "project"
+    limits   = { cpu = 600, file_size = "1G", processes = 4096, memory = "8G" },  -- false turns one off
+    keep_env = { "NPM_TOKEN" },    -- secret-looking variables to pass through anyway
+    isolate  = true,               -- namespaces: empty home, private /tmp and PIDs, hidden .env files
+    hide     = { ".env", ".env.*", "*.pem" },  -- with isolate: files that read as empty (default .env, .env.*)
+    -- network = { hosts = { "crates.io", "*.crates.io", "github.com" } },  -- with isolate: a host allowlist
+    sandbox  = false,              -- opt out: bash runs unconfined, as you
 }
 ```
 
-The welcome line shows the sandbox status. If the kernel has no Landlock, bash
-is refused rather than run unconfined (unless `sandbox = false`). Not
-restricted: reading files (including secrets in your home directory) and
-network access — the sandbox prevents damage, not data from leaving. Manual
-mode, where you see every command first, is still the safest.
+With `reads = "project"`, `/tmp` and `$TMPDIR` stay readable (they're writable),
+including other programs' temp files. A tool that needs a config file in your
+home directory fails with "Permission denied" until you add it to `readable`.
+
+`processes` (RLIMIT_NPROC) counts all your processes and threads, not just the
+agent's, and `memory` (address space) breaks programs that reserve large
+virtual ranges (Go, the JVM), so both are off unless you set them.
+
+The welcome line shows the sandbox status. If the kernel has no Landlock, lacks
+the network rules you asked for, or doesn't allow unprivileged user namespaces
+(`isolate`; some distributions turn them off, e.g. Ubuntu via AppArmor), bash is
+refused rather than run with less protection than configured (unless `sandbox =
+false`). Not restricted: reading files (unless you set `reads = "project"` or
+`isolate`), UDP, and TCP (unless you set `network`). Manual mode, where you see every command first, is still
+the safest.
+
+### Sandbox backends: Landlock, Podman, micro-VM
+
+`gauntlet.agent.sandbox` picks where bash runs:
+
+| `sandbox` | What it is | Needs | Isolation |
+|---|---|---|---|
+| `true` (default) | the Landlock + seccomp helper above, optionally `isolate` | Linux 5.13+ (namespaces for `isolate`) | the host kernel's sandboxing |
+| `"podman"` | a rootless container per session | `podman` (NixOS: `virtualisation.podman.enable = true`) | a container: only the project is mounted |
+| `"vm"` | a QEMU/KVM micro-VM per session | `qemu-system-x86_64`, `/dev/kvm`, and Nix to build the guest | its own kernel |
+| `false` | no sandbox | | none |
+
+**Podman.** One container per session, from `podman = { image = "…" }` (default
+`docker.io/library/buildpack-deps:stable`). It runs as your uid
+(`--userns=keep-id`) with the project and `writable` dirs mounted at the same
+paths, and nothing else from your machine: no home directory, no host
+environment. `hide` files read as empty, `network = "none"` means
+`--network=none`, and `limits` become `--ulimit`/`--memory`. Tools come from
+the image, so pick one with your toolchain (e.g. `docker.io/library/rust:latest`).
+Stopping a command kills it inside the container. The container is removed when
+gauntlet exits, and leftovers of crashed gauntlets on the next start.
+
+```lua
+gauntlet.agent = { sandbox = "podman", podman = { image = "docker.io/library/rust:latest", args = { "--cpus=4" } }, network = "none" }
+```
+
+Not with Podman (yet): `isolate`, `review`, `reads`, port lists and
+`network = { hosts }`. Podman can't force traffic through the proxy, so use
+`isolate` or the VM for a host allowlist. The Docker group, if you're in it, is
+equivalent to root; that's why this backend is Podman, rootless.
+
+**Micro-VM.** A QEMU/KVM VM with its own kernel. The guest, built once from
+`nix/vm.nix` with Nix (a kernel, busybox and a few modules), shares only the
+project (read-write) and the host's `/nix/store` (read-only, so bash, git,
+cargo and your other tools are there) over 9p. gauntlet's own binary runs
+inside as the agent that executes commands, several at once. The VM boots in
+about two seconds on the first command, and is shut down when gauntlet exits.
+
+```lua
+gauntlet.agent = { sandbox = "vm", vm = { memory = "4G", cpus = 4 }, network = { hosts = { "crates.io", "*.crates.io", "github.com" } } }
+```
+
+- `network = "none"`: no network card.
+- `"all"` (the default): QEMU's user networking.
+- `{ hosts = { … } }`: no network card either. The VM's only way out is a
+  connection, tunnelled to the host, to gauntlet's allowlisting proxy, with
+  `HTTPS_PROXY` set. The host's CA certificates are there too.
+
+`hide` works as for Podman. `vm = { kernel, initrd }` uses your own guest
+instead of the Nix-built one; it has to run `gauntlet __vm-agent` like
+`nix/vm.nix` does. Not with the VM (yet): `isolate`, `review`, `reads` and port
+lists.
+
+### Review before it lands (`review = true`)
+
+```lua
+gauntlet.agent = { isolate = true, review = true }
+```
+
+With `review`, the agent's changes don't touch your files. Its bash writes, its
+file tools and team agents all go to an overlay of the project, kept per session
+in gauntlet's data folder, and you decide what to keep:
+
+- `/diff [path]` lists the pending changes (`+` added, `~` changed, `-`
+  deleted) with a diff of each;
+- `/apply [path]` copies them (or those under `path`) into the project;
+- `/discard [path]` drops them.
+
+The status line shows `Δ3 pending (/diff)`. `/apply` and `/discard` wait until
+the chat and the agents are done. A resumed session brings its pending changes
+back. Review needs `isolate` (bash writes go to the overlay inside the
+namespace) and isn't available with Podman or the VM yet.
 
 ## Lua chat tools
 
@@ -145,7 +679,9 @@ gauntlet.chat = {
 
 When the model calls a tool, the call and its result appear in the transcript
 (`⚙ calculate({...})` / `⎿ 26.6`), and the reply continues with the result,
-up to `max_turns` requests per prompt. A tool without a handler (or an unknown
+up to `max_turns` requests per prompt (50 with the agent, 8 without). At the
+limit the reply pauses with a note; the conversation stays intact, so typing
+"continue" carries on. A tool without a handler (or an unknown
 one) ends the reply at the call. Handlers run inside gauntlet with full Lua, so
 they can read files or run commands: only configure tools you trust. Saving the
 config while the app is open updates the tools. Tool calling needs
@@ -210,6 +746,64 @@ so those results aren't directly comparable.
 `--plain` exits 0 if every task passed on every model, 1 if any failed or
 errored, and 2 if the config could not be loaded.
 
+## Hosted models (Claude, OpenAI, Gemini)
+
+Anything with an OpenAI-compatible `/chat/completions` endpoint works as a
+target, local or hosted, in the chat, the agent, teams and tasks alike:
+
+```lua
+gauntlet.models = {
+    "qwen4-35b-a3b",   -- the local llama.cpp server, as before
+    { name = "sonnet", model = "claude-sonnet-5", server = "https://api.anthropic.com/v1",
+      key = "ANTHROPIC_API_KEY", context = 1000000, params = { temperature = false }, parallel = 4 },
+    { name = "gpt", model = "gpt-6.2-sol", server = "https://api.openai.com/v1", key = "OPENAI_API_KEY",
+      params = { max_tokens = false, max_completion_tokens = 32768, temperature = false }, context = 1050000 },
+    { name = "gemini", model = "gemini-4-carbon", key = "GEMINI_API_KEY", context = 1000000,
+      server = "https://generativelanguage.googleapis.com/v1beta/openai" },
+}
+```
+
+- `server`: the API's base URL. With a path, `/chat/completions` is appended;
+  a bare host (llama.cpp) gets `/v1/chat/completions`.
+- `key`: the **name of the environment variable** holding the API key, sent as
+  `Authorization: Bearer …`. It's read per request, and a missing variable is
+  an error naming it. Putting the key itself in `key` is rejected, so configs
+  stay safe to share. The variable can be exported or put in a `.env` file
+  (copy `.env.example`, which lists the three vendors' variables)
+  next to the config (`ANTHROPIC_API_KEY=sk-…`, one per line; `#` comments,
+  `export` and quotes are fine; exported variables win). `.env` is
+  gitignored and re-read on reload. Its values never enter gauntlet's
+  environment, so the agent's bash commands don't inherit them, but the agent
+  can still read the file itself: the sandbox restricts writing, not reading.
+- `params`: fields merged into every request; `false` removes one. OpenAI's
+  reasoning models need `max_completion_tokens` instead of `max_tokens` and
+  only accept the default temperature, as above.
+- `context`: the context window, for the gauge and auto-compaction (hosted
+  APIs have no llama.cpp `/props` to ask, and gauntlet doesn't try).
+- `parallel`: requests in flight at once on this server (default 1 without
+  `/props`); overrides `gauntlet.parallel`.
+- `price`: USD per million tokens, `{ input, output, long? }`, for the cost
+  column of the usage dashboard. `long = { above, input, output }` is the rate
+  for requests whose prompt exceeds `above` tokens (OpenAI bills prompts over
+  272K at a higher rate). Cost is worked out per request, so the tier follows
+  each prompt. Cached-input discounts aren't modelled, so with prompt caching
+  the real bill is lower.
+
+The same keys at the top level (`gauntlet.key`, `gauntlet.params`,
+`gauntlet.context`, `gauntlet.price`) apply to the single `gauntlet.model`
+and to entries without their own `server`.
+
+Limits: thinking may not show (these endpoints don't stream llama.cpp's
+`reasoning_content`), tok/s is measured client-side, nothing tracks cost, and
+timings include network latency, so they don't compare with local runs.
+
+The default `gauntlet.lua` lists the current Claude, GPT and Gemini models
+(through `claude()`, `openai()` and `gemini()` helpers) after the local model,
+which stays the chat's default; Tab picks another, and each vendor's key is
+only needed once one of its models is used. OpenAI documents that Chat
+Completions doesn't support function calling for GPT-6 Astra, so the agent's
+tools may fail on it.
+
 ## Layout
 
 - `src/main.rs` — CLI entry; `--plain` mode prints results to stdout.
@@ -229,6 +823,10 @@ errored, and 2 if the config could not be loaded.
 - `src/sandbox.rs` — Landlock helper that confines the agent's bash.
 - `src/session.rs` — saving, listing and loading chat sessions.
 - `src/memory.rs` — the project memory file (`GAUNTLET.md` / `AGENTS.md`).
+- `src/modules.rs` — Lua modules: `gauntlet.command`, `gauntlet.exec`, the `app` API.
+- `modules/wtree.lua` — the `/wtree` command (git worktrees), as a module.
+- `modules/team.lua` — the `/team` command (agents with an inbox), as a module.
+- `src/tui/agents.rs` — background agents (`app.spawn`) and the Team view.
 - `src/input.rs` — multi-line prompt editor with soft wrapping.
 - `tests/smoke.lua` — smoke test / example tasks for every option.
 - `gauntlet.lua` — default config: settings only, no tasks. Exposes:
@@ -237,3 +835,6 @@ errored, and 2 if the config could not be loaded.
   - `task(name, { prompt | messages, system?, tools?, max_turns?, max_tokens?,
     temperature?, expect?, runs?, min_pass?, models? })` — register a task;
     the comment at the top of `gauntlet.lua` documents every option
+## License
+
+MIT; see [LICENSE](LICENSE).

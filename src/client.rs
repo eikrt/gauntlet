@@ -1,4 +1,7 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -22,6 +25,111 @@ pub struct ToolCall {
     /// What the Lua handler returned; filled in by `convo`, `None` if the
     /// tool has no handler.
     pub result: Option<String>,
+}
+
+/// Variables from the config's `.env` (`load_dotenv`). They're kept here
+/// rather than put in the process environment, so the agent's bash commands
+/// (which inherit that environment) never see the API keys.
+static DOTENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Load `<dir>/.env`, replacing what an earlier load read (a config reload
+/// re-reads it). A missing file is fine. Returns how many variables it set.
+pub fn load_dotenv(dir: &Path) -> Result<usize, String> {
+    let path = dir.join(".env");
+    let vars = match std::fs::read_to_string(&path) {
+        Ok(text) => parse_dotenv(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let n = vars.len();
+    *DOTENV.lock().unwrap() = Some(vars);
+    Ok(n)
+}
+
+/// `KEY=value` lines; blank lines and `#` comments are skipped, `export ` is
+/// allowed, and a value may be wrapped in single or double quotes.
+fn parse_dotenv(text: &str) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || key.starts_with('#') {
+            continue;
+        }
+        let value = value.trim();
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|q| value.strip_prefix(*q).and_then(|v| v.strip_suffix(*q)))
+            .unwrap_or(value);
+        vars.insert(key.to_string(), value.to_string());
+    }
+    vars
+}
+
+/// A secret by variable name: the environment first, then `.env`.
+fn secret(var: &str) -> Option<String> {
+    secret_in(var, DOTENV.lock().unwrap().as_ref())
+}
+
+fn secret_in(var: &str, dotenv: Option<&HashMap<String, String>>) -> Option<String> {
+    let found = std::env::var(var).ok().filter(|v| !v.trim().is_empty());
+    found
+        .or_else(|| dotenv.and_then(|vars| vars.get(var).cloned()))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// What a hosted API needs beyond the server URL: the environment variable
+/// holding its API key, and request fields to override (`false` removes one).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Access {
+    pub key: Option<String>,
+    pub params: Option<Value>,
+}
+
+impl Access {
+    /// The `Authorization` header value, looked up now (the environment,
+    /// then `.env`) so a key set after launch still works.
+    fn bearer(&self) -> Result<Option<String>, String> {
+        let Some(var) = &self.key else { return Ok(None) };
+        match secret(var) {
+            Some(key) => Ok(Some(format!("Bearer {key}"))),
+            None => Err(format!("${var} is not set (the API key for this model; export it or put it in .env)")),
+        }
+    }
+
+    /// Apply `params` to a request body: values replace fields, `false`
+    /// removes them (e.g. `max_tokens` for OpenAI's reasoning models).
+    fn apply(&self, body: &mut Value) {
+        let (Some(Value::Object(params)), Some(body)) = (&self.params, body.as_object_mut()) else { return };
+        for (k, v) in params {
+            if *v == Value::Bool(false) {
+                body.remove(k);
+            } else {
+                body.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+/// The chat completions URL: a server given with a path (a hosted API's base
+/// URL, e.g. `https://api.openai.com/v1`) gets `/chat/completions`; a bare
+/// host (llama.cpp) gets `/v1/chat/completions`.
+pub fn completions_url(server: &str) -> String {
+    let base = server.trim_end_matches('/');
+    let has_path = base.split_once("://").map_or(base, |(_, rest)| rest).contains('/');
+    if has_path {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
+}
+
+/// Hosted APIs (https, or a key) have no llama.cpp `/props`.
+pub fn has_props(server: &str, access: &Access) -> bool {
+    access.key.is_none() && !server.starts_with("https://")
 }
 
 /// Result of one chat completion (or, from `Conversation::outcome`, of a
@@ -62,7 +170,9 @@ pub const CANCELLED: &str = "cancelled";
 pub fn complete(
     server: &str,
     model: &str,
+    access: &Access,
     request: &Request,
+    slot: Option<usize>,
     mut on_delta: impl FnMut(Delta, &str) -> bool,
 ) -> Result<Outcome, String> {
     let mut body = serde_json::json!({
@@ -76,6 +186,18 @@ pub fn complete(
     if let Some(tools) = &request.tools {
         body["tools"] = tools.clone();
     }
+    // llama.cpp: run on this slot, whose cache still holds this
+    // conversation's earlier prompt, so only the new part is processed.
+    if let Some(slot) = slot {
+        body["id_slot"] = slot.into();
+        body["cache_prompt"] = true.into();
+    }
+    if let Some(serde_json::Value::Object(extra)) = &request.extra {
+        for (key, value) in extra {
+            body[key] = value.clone();
+        }
+    }
+    access.apply(&mut body);
 
     // No overall timeout: a long generation is fine as long as tokens keep
     // arriving. The read timeout also covers prompt processing before the
@@ -84,9 +206,12 @@ pub fn complete(
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(600))
         .build();
-    let url = format!("{}/v1/chat/completions", server.trim_end_matches('/'));
+    let mut post = agent.post(&completions_url(server));
+    if let Some(bearer) = access.bearer()? {
+        post = post.set("Authorization", &bearer);
+    }
     let started = Instant::now();
-    let response = agent.post(&url).send_json(&body).map_err(|e| match e {
+    let response = post.send_json(&body).map_err(|e| match e {
         ureq::Error::Status(code, resp) => {
             format!("HTTP {code}: {}", resp.into_string().unwrap_or_default().trim())
         }
@@ -198,4 +323,87 @@ fn absorb(out: &mut Outcome, chunk: &Value, field: &str, on_delta: &mut impl FnM
         out.tokens_per_sec = Some(tps);
     }
     keep_going
+}
+
+/// What a llama.cpp server says about itself (`/props`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerProps {
+    /// Context window per request (`default_generation_settings.n_ctx`).
+    pub n_ctx: Option<u64>,
+    /// Requests it can process at once (`total_slots`, llama-server's `-np`).
+    pub slots: Option<usize>,
+}
+
+/// Ask a server for its `/props`; empty if it doesn't say (e.g. not
+/// llama.cpp) or isn't reachable.
+pub fn server_props(server: &str) -> ServerProps {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+    let url = format!("{}/props", server.trim_end_matches('/'));
+    let Some(props) = agent.get(&url).call().ok().and_then(|r| r.into_json::<Value>().ok()) else {
+        return ServerProps::default();
+    };
+    ServerProps {
+        n_ctx: props.pointer("/default_generation_settings/n_ctx").and_then(Value::as_u64).filter(|n| *n > 0),
+        slots: props.get("total_slots").and_then(Value::as_u64).filter(|n| *n > 0).map(|n| n as usize),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_url_keeps_a_base_path() {
+        assert_eq!(completions_url("http://127.0.0.1:8081"), "http://127.0.0.1:8081/v1/chat/completions");
+        assert_eq!(completions_url("http://127.0.0.1:8081/"), "http://127.0.0.1:8081/v1/chat/completions");
+        assert_eq!(completions_url("https://api.openai.com/v1"), "https://api.openai.com/v1/chat/completions");
+        assert_eq!(
+            completions_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+    }
+
+    #[test]
+    fn params_replace_and_remove_fields() {
+        let access = Access {
+            key: None,
+            params: Some(serde_json::json!({ "max_tokens": false, "max_completion_tokens": 100, "temperature": 1 })),
+        };
+        let mut body = serde_json::json!({ "model": "m", "max_tokens": 50, "temperature": 0.7 });
+        access.apply(&mut body);
+        assert_eq!(body, serde_json::json!({ "model": "m", "max_completion_tokens": 100, "temperature": 1 }));
+    }
+
+    #[test]
+    fn bearer_reads_the_named_variable() {
+        assert_eq!(Access::default().bearer(), Ok(None));
+        let missing = Access { key: Some("GAUNTLET_TEST_NO_SUCH_KEY".into()), params: None };
+        assert_eq!(missing.bearer(), Err("$GAUNTLET_TEST_NO_SUCH_KEY is not set (the API key for this model; export it or put it in .env)".into()));
+        std::env::set_var("GAUNTLET_TEST_KEY", "sk-1");
+        let set = Access { key: Some("GAUNTLET_TEST_KEY".into()), params: None };
+        assert_eq!(set.bearer(), Ok(Some("Bearer sk-1".into())));
+        assert!(!has_props("http://x", &set) && !has_props("https://x", &Access::default()) && has_props("http://x", &Access::default()));
+    }
+
+    #[test]
+    fn dotenv_is_parsed_and_backs_the_environment() {
+        let vars = parse_dotenv("# keys\nexport A_KEY=\"sk-a\"\nB_KEY = 'sk b'\n\nC_KEY=plain # not a comment\nnot a line\n#D_KEY=x\n");
+        assert_eq!(vars.get("A_KEY").map(String::as_str), Some("sk-a"));
+        assert_eq!(vars.get("B_KEY").map(String::as_str), Some("sk b"));
+        assert_eq!(vars.get("C_KEY").map(String::as_str), Some("plain # not a comment"));
+        assert_eq!(vars.len(), 3);
+
+        let dir = std::env::temp_dir().join(format!("gauntlet-dotenv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "GAUNTLET_DOTENV_ONLY=sk-file\nGAUNTLET_DOTENV_BOTH=sk-file\n").unwrap();
+        assert_eq!(load_dotenv(&dir), Ok(2));
+        // (Other tests load configs in parallel, which replaces the shared map,
+        // so the lookup is checked against the parsed file directly.)
+        let vars = parse_dotenv(&std::fs::read_to_string(dir.join(".env")).unwrap());
+        std::env::set_var("GAUNTLET_DOTENV_BOTH", "sk-env");
+        assert_eq!(secret_in("GAUNTLET_DOTENV_ONLY", Some(&vars)).as_deref(), Some("sk-file"));
+        // The real environment wins, and .env never reaches it (bash children inherit it).
+        assert_eq!(secret_in("GAUNTLET_DOTENV_BOTH", Some(&vars)).as_deref(), Some("sk-env"));
+        assert!(std::env::var("GAUNTLET_DOTENV_ONLY").is_err());
+    }
 }

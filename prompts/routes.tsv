@@ -1,0 +1,92 @@
+# Labelled prompts for evaluating prompt routers (rules, dmodel): label<TAB>prompt.
+# Labels are prompts/chat names that can be told from the text alone, or "none"
+# (nothing specific: the base prompt fits). Mode-driven picks (planner in plan
+# mode, pair-programmer in manual mode) aren't in here; the rules own those.
+# Many lines avoid the rules' keywords on purpose, since those are the cases a
+# decision model has to win.
+debugger	cargo test fails with a panic in config.rs line 210
+debugger	the app crashes when I resize the terminal
+debugger	why does the build break after I pulled main?
+debugger	thread 'main' panicked at 'called `Option::unwrap()` on a `None` value', src/tui.rs:1492
+debugger	login stopped working since yesterday, users get a blank page
+debugger	the output is wrong: totals are off by one in the report
+debugger	something is off with the session save, it loses the last message
+debugger	TypeError: Cannot read properties of undefined (reading 'map')
+debugger	the server hangs forever on the second request
+debugger	memory keeps growing until the process gets killed
+debugger	the CI job is red on the sandbox test, can you figure out why
+debugger	my changes to the parser made three tests go red
+reviewer	review my diff before I merge
+reviewer	can you look over the changes on this branch?
+reviewer	is this PR safe to ship?
+reviewer	check my last commit for mistakes
+reviewer	give me feedback on the uncommitted changes in src/
+reviewer	sanity-check what I did in client.rs
+reviewer	anything wrong with how I handled errors in the new code?
+reviewer	critique the patch I just staged
+reviewer	go through git diff main...HEAD and flag problems
+reviewer	does my refactor of the queue introduce any bugs?
+reviewer	audit the latest changes for security issues
+reviewer	would you approve this change as it is?
+tdd	write tests first, then implement a slugify function
+tdd	let's do this test-driven: parse durations like 1h30m
+tdd	start with a failing test for the empty-input case, then fix it
+tdd	red, green, refactor on the retry logic please
+tdd	add a unit test that reproduces the overflow before you touch the code
+tdd	implement the date parser TDD style
+tdd	I want test coverage to drive this feature: rate limiting per server
+tdd	begin with a test for each edge case, then write the code to pass them
+tdd	use tests to pin down the behaviour of merge_ranges, then implement it
+tdd	first a test proving the bug, then the fix
+codebase-guide	how does the job queue pick a slot?
+codebase-guide	where is the config file parsed?
+codebase-guide	what does Workspace::resolve do?
+codebase-guide	explain how compaction works in this project
+codebase-guide	walk me through what happens when I press enter in the chat
+codebase-guide	which module owns the session files?
+codebase-guide	I don't understand the sandbox setup, can you give me an overview?
+codebase-guide	who calls finish_chat and when?
+codebase-guide	what's the purpose of the overlay directory?
+codebase-guide	give me a tour of the tui module
+codebase-guide	how are tool calls matched to their results after a resume?
+codebase-guide	where would I start if I wanted to add a new slash command?
+commit-message	write a commit message for the staged changes
+commit-message	draft a PR description for this branch
+commit-message	summarize my changes as a changelog entry
+commit-message	what should I put as the commit subject for this?
+commit-message	give me release notes for everything since v0.3
+commit-message	describe this diff for the reviewers in the pull request
+commit-message	help me word the commit for the sandbox fix
+commit-message	prepare a squash message for these five commits
+commit-message	I need a good one-line summary of these changes for git
+commit-message	turn my diff into a conventional-commits message
+planner	make a plan for migrating the config to TOML, don't change anything yet
+planner	before writing any code, outline the steps to add OAuth login
+planner	how would you approach splitting tui.rs into smaller modules? just the plan
+planner	design the implementation for a plugin system, no code
+planner	propose a step-by-step approach to support Windows
+planner	what's your strategy for adding streaming to the report command? plan only
+planner	think through how to add multi-user sessions and write up the steps
+planner	lay out a roadmap for replacing ureq with an async client
+planner	I need an implementation plan for undo across multiple files
+planner	sketch the changes needed to support images in the chat, don't implement
+rubber-duck	I'm stuck on how to model permissions, let me think out loud with you
+rubber-duck	can you just ask me questions while I figure out this design?
+rubber-duck	be my rubber duck for a minute
+rubber-duck	help me think, don't solve it: why would the cache miss here?
+rubber-duck	I want to talk through my idea for the scheduler
+rubber-duck	don't give me the answer, help me reason about it
+rubber-duck	poke holes in my thinking as I explain the plan
+rubber-duck	let me explain the bug to you and you ask clarifying questions
+none	add a dark theme
+none	rename the struct Foo to Bar everywhere
+none	bump the version to 0.4.0
+none	make the status line show the git branch
+none	add a --json flag to the report command
+none	implement CSV export for the results
+none	support a NO_COLOR environment variable
+none	move the helper functions into their own file
+none	add a keyboard shortcut to copy the last reply
+none	make the default temperature configurable per model
+none	update the README with the new options
+none	delete the unused vm functions

@@ -1,0 +1,106 @@
+//! A module's form (`app.form`): a popup of number and choice fields, e.g.
+//! how many developers `/team` starts and which model each runs on. ↑/↓ pick
+//! a field, ←/→ (or -/+) change it, digits type a number, letters search a
+//! choice field's options; enter submits (calling the module back), esc
+//! cancels.
+
+use ratatui::widgets::Clear;
+
+use super::*;
+
+pub(super) struct Form {
+    spec: modules::FormSpec,
+    sel: usize,
+    /// What was typed into the selected field (digits for a number, a search
+    /// for a choice), until another key.
+    typed: String,
+}
+
+impl App {
+    pub(super) fn open_form(&mut self, spec: modules::FormSpec) {
+        self.form = Some(Form { spec, sel: 0, typed: String::new() });
+    }
+
+    /// Keys while the form is open (it takes them all). Returns true to quit.
+    pub(super) fn form_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(mut form) = self.form.take() else { return false };
+        let count = form.spec.fields.len();
+        let field = &mut form.spec.fields[form.sel];
+        let mut typed = String::new();
+        match key.code {
+            KeyCode::Char('c') if ctrl => return true,
+            KeyCode::Esc => {
+                self.chat.info(format!("{} cancelled", form.spec.title));
+                return false;
+            }
+            KeyCode::Enter => {
+                if let Err(e) = form.spec.submit() {
+                    self.chat.info(format!("{}: {e}", form.spec.title));
+                }
+                return false;
+            }
+            KeyCode::Down | KeyCode::Tab => form.sel = (form.sel + 1) % count,
+            KeyCode::Up | KeyCode::BackTab => form.sel = (form.sel + count - 1) % count,
+            // Choices wrap around; numbers stop at their limits.
+            KeyCode::Right | KeyCode::Char('+') if !field.choices.is_empty() => field.value = (field.value + 1) % (field.max + 1),
+            KeyCode::Left | KeyCode::Char('-') if !field.choices.is_empty() => field.value = (field.value + field.max) % (field.max + 1),
+            KeyCode::Right | KeyCode::Char('+') => field.value = (field.value + 1).min(field.max),
+            KeyCode::Left | KeyCode::Char('-') => field.value = (field.value - 1).max(field.min),
+            KeyCode::Backspace if !field.choices.is_empty() => typed = form.typed.chars().rev().skip(1).collect::<Vec<_>>().into_iter().rev().collect(),
+            // A choice field: jump to the first option containing what was typed.
+            KeyCode::Char(c) if !ctrl && !field.choices.is_empty() => {
+                typed = format!("{}{c}", form.typed);
+                let needle = typed.to_lowercase();
+                match field.choices.iter().position(|o| o.to_lowercase().contains(&needle)) {
+                    Some(i) => field.value = i as i64,
+                    None => typed = form.typed.clone(),
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() => {
+                typed = format!("{}{c}", form.typed);
+                if let Ok(n) = typed.parse::<i64>() {
+                    field.value = n.clamp(field.min, field.max);
+                }
+            }
+            _ => {}
+        }
+        form.typed = typed;
+        self.form = Some(form);
+        false
+    }
+
+    pub(super) fn draw_form(&self, frame: &mut Frame) {
+        let Some(form) = &self.form else { return };
+        let fields = &form.spec.fields;
+        let area = frame.area();
+        let label_width = fields.iter().map(|f| f.label.chars().count()).max().unwrap_or(0);
+        let value_width = fields.iter().flat_map(|f| f.choices.iter().map(|c| c.chars().count()).chain([2])).max().unwrap_or(2);
+        // marker, label, "◀ value ▶", hint, borders and padding.
+        let hint_width = fields.iter().map(|f| f.hint.chars().count()).max().unwrap_or(0);
+        let row = 2 + label_width + 2 + value_width + 4 + 2 + hint_width + 4;
+        let width = area.width.saturating_sub(4).min(row.max(72) as u16);
+        let height = (fields.len() as u16 + 4).min(area.height);
+        let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + area.height.saturating_sub(height) / 2, width, height };
+
+        let mut lines = vec![Line::default()];
+        for (n, f) in fields.iter().enumerate() {
+            let selected = n == form.sel;
+            let marker = if selected { "▶ " } else { "  " };
+            let value = format!("◀ {:^value_width$} ▶", f.shown());
+            let value = if selected { value.black().on_cyan() } else { value.into() };
+            let mut spans = vec![Span::raw(marker), format!("{:<label_width$}  ", f.label).bold(), value];
+            if selected && !form.typed.is_empty() && !f.choices.is_empty() {
+                spans.push(format!("  search: {}", form.typed).yellow());
+            } else if !f.hint.is_empty() {
+                spans.push(format!("  {}", f.hint).dark_gray());
+            }
+            lines.push(Line::from(spans));
+        }
+        let block = Block::bordered()
+            .title(Line::from(format!(" {} ", form.spec.title)).bold())
+            .title_bottom(" ↑↓ field · ←→ change · type to search / set · enter ok · esc cancel ".dark_gray());
+        frame.render_widget(Clear, popup);
+        frame.render_widget(Paragraph::new(lines).block(block), popup);
+    }
+}

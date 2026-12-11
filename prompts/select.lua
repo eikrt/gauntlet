@@ -1,0 +1,71 @@
+-- Default rules for choosing a system prompt (gauntlet.prompts.pick). gauntlet
+-- calls this once per submitted prompt, and again with the last prompt when
+-- the mode changes. It returns the prompt names to use, joined in order, or
+-- nil when no rule matches (then the router decides, if one is configured,
+-- else gauntlet.prompts.default).
+--
+-- ctx: text (the prompt), mode ("manual" | "auto" | "plan", nil without the
+-- agent), model (target name), local_model (not a hosted API),
+-- context_size (or nil), turn (user prompts so far, this one included),
+-- previous (the last pick's names, or nil), can_route (a router would answer
+-- a nil), routed (the router's choice, when it has answered).
+--
+-- Rules go from specific to general; the first match wins. Edit freely: the
+-- file is plain Lua, and src/tui/profile.rs tests the cases below.
+
+-- The everyday prompt for the mode and model.
+local function base(ctx)
+    if not ctx.mode then return "concise" end
+    return ctx.local_model and "agent-small-model" or "agent-default"
+end
+
+-- Plan mode can't run anything, so its prompts stand alone; elsewhere a
+-- specialist adds to the base.
+local function with(ctx, specialist)
+    if ctx.mode == "plan" or specialist == base(ctx) then return { specialist } end
+    return { base(ctx), specialist }
+end
+
+-- Whether `t` (lower case) contains any of the Lua patterns.
+local function any(t, patterns)
+    for _, p in ipairs(patterns) do
+        if t:find(p) then return true end
+    end
+    return false
+end
+
+local REVIEW = { "%f[%w]review", "look over", "%f[%w]diff%f[%W]", "before i merge", "sanity.check" }
+local COMMIT = { "commit message", "pr description", "pull request description", "changelog", "release notes" }
+local TDD = { "test.first", "%f[%w]tdd%f[%W]", "write tests? for", "red.green" }
+local DEBUG = {
+    "%f[%w]fail", "%f[%w]errors?%f[%W]", "%f[%w]panic", "%f[%w]broken%f[%W]", "%f[%w]crash",
+    "doesn't work", "does not work", "isn't working", "not working", "%f[%w]bug%f[%W]",
+    "traceback", "stack trace", "exception", "segfault", "regression",
+}
+local QUESTION = { "^how ", "^where ", "^what ", "^why ", "^which ", "^explain", "^walk me through" }
+-- Short replies that continue the previous request rather than start one.
+local FOLLOW_UP = { "^ok", "^yes", "^no%f[%W]", "^go", "^continue", "^proceed", "^do it", "^sure", "^thanks", "^lgtm", "^next" }
+
+return function(ctx)
+    if ctx.routed then return with(ctx, ctx.routed) end
+    local t = ctx.text:lower():gsub("^%s+", "")
+
+    -- "ok, go on" keeps the working style of the request it answers.
+    if ctx.previous and #t < 40 and any(t, FOLLOW_UP) then return ctx.previous end
+
+    -- A plain chat has no tools; keep it short.
+    if not ctx.mode then return { "concise" } end
+
+    if any(t, COMMIT) then return with(ctx, "commit-message") end
+    if any(t, REVIEW) then return with(ctx, "reviewer") end
+    if any(t, TDD) then return with(ctx, "tdd") end
+    -- Debugging needs commands; in plan mode it becomes a plan.
+    if ctx.mode ~= "plan" and any((t:gsub("error handling", "")), DEBUG) then return with(ctx, "debugger") end
+    if any(t, QUESTION) and t:find("%?%s*$") then return with(ctx, "codebase-guide") end
+    if ctx.mode == "plan" then return { "planner" } end
+
+    -- Nothing specific: let the router look at it, if there is one.
+    if ctx.can_route then return nil end
+    if ctx.mode == "manual" then return with(ctx, "pair-programmer") end
+    return { base(ctx) }
+end

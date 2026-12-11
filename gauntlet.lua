@@ -21,7 +21,7 @@
 -- `tools = { { name, description?, parameters? (JSON schema), handler? } }`
 -- offers tools. With a handler, `handler(args, raw_json)` is called and its
 -- return value (string, or table → JSON) is sent back as the tool result;
--- the conversation continues up to `max_turns` (default 8) requests. Without
+-- the conversation continues up to `max_turns` (default 4096) requests. Without
 -- a handler the run ends at the call. `expect = { called = "name" }` checks
 -- that a tool was called; check functions get `info.tool_calls` (each with
 -- name, arguments, raw_arguments, result) and `info.turns`.
@@ -48,30 +48,167 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 --     "qwen4-35b-a3b",
 --     { name = "gemma", model = "gemma-4-27b", server = "http://127.0.0.1:8082" },
 -- }
+--
+-- Hosted APIs work through their OpenAI-compatible endpoints. `server` is the
+-- base URL (with a path, `/chat/completions` is appended; a bare host gets
+-- `/v1/chat/completions`), `key` names the environment variable holding the
+-- API key (never the key itself; export it or put it in .env next to this
+-- file, which is gitignored), `params` overrides request fields (false
+-- removes one), `context` is the context window (hosted APIs don't report it)
+-- and `parallel` the requests in flight at once. The same keys at the top
+-- level (gauntlet.key, …) apply to entries without their own server.
+
+-- `price` is USD per million tokens, for the cost column of the usage
+-- dashboard (/usage): { input, output, long? }, where long = { above, input,
+-- output } is the rate once a request's prompt exceeds `above` tokens.
+-- Prices as of December 2026 (standard tier, no caching discounts).
+
+-- Claude models via Anthropic's OpenAI-compatible endpoint ($ANTHROPIC_API_KEY;
+-- only needed when one is picked). The context window is 1M except for Haiku
+-- 4.5 (200K). Sampling parameters are rejected (400) by the Claude 5 models
+-- and Opus 4.7/4.8, so those drop `temperature` (`sampling = true` keeps it).
+local function claude(m)
+    return {
+        name = m[1], model = m[2], server = "https://api.anthropic.com/v1", key = "ANTHROPIC_API_KEY",
+        context = m.context or 1000000, parallel = 4, price = { input = m.input, output = m.output },
+        params = not m.sampling and { temperature = false } or nil,
+    }
+end
+
+-- OpenAI ($OPENAI_API_KEY). The GPT-6 models reason, so they get
+-- `max_completion_tokens` (with room for reasoning) instead of `max_tokens`,
+-- and no `temperature`. OpenAI says Chat Completions, which gauntlet uses,
+-- doesn't support function calling for GPT-6 Astra (or "6.1 Sol"), so the
+-- agent's tools may fail on those two; plain chat and tool-less tasks work.
+-- Prompts over 272K tokens are billed at the long-context rate.
+local function openai(m)
+    return {
+        name = m[1], model = m[1], server = "https://api.openai.com/v1", key = "OPENAI_API_KEY",
+        context = 1050000, parallel = 4,
+        params = { max_tokens = false, max_completion_tokens = 32768, temperature = false },
+        price = { input = m.input, output = m.output, long = { above = 272000, input = m.long[1], output = m.long[2] } },
+    }
+end
+
+-- Google ($GEMINI_API_KEY) via the Gemini API's OpenAI-compatible endpoint.
+-- Output prices include thinking tokens.
+local function gemini(m)
+    return {
+        name = m[1], model = m[1], server = "https://generativelanguage.googleapis.com/v1beta/openai",
+        key = "GEMINI_API_KEY", context = 1000000, parallel = 4, price = { input = m.input, output = m.output },
+    }
+end
+
+gauntlet.models = {
+    "qwen4-35b-a3b",   -- the local server above stays first, so it's the chat's default (free)
+    claude { "sonnet-5", "claude-sonnet-5", input = 2, output = 10 },
+    claude { "sonnet-4.6", "claude-sonnet-4-6", input = 3, output = 15, sampling = true },
+    claude { "opus-5.5", "claude-opus-5-5", input = 4, output = 20 },
+    claude { "opus-5", "claude-opus-5", input = 5, output = 25 },
+    claude { "opus-4.8", "claude-opus-4-8", input = 5, output = 25 },
+    claude { "opus-4.7", "claude-opus-4-7", input = 5, output = 25 },
+    claude { "opus-4.6", "claude-opus-4-6", input = 5, output = 25, sampling = true },
+    claude { "fable-5.1", "claude-fable-5-1", input = 10, output = 50 },
+    claude { "fable-5", "claude-fable-5", input = 10, output = 50 },
+    claude { "haiku-4.5", "claude-haiku-4-5", input = 1, output = 5, sampling = true, context = 200000 },
+    openai { "gpt-6.2-astra", input = 8, output = 40, long = { 16, 60 } },
+    openai { "gpt-6.2-sol", input = 2, output = 10, long = { 4, 15 } },
+    openai { "gpt-6.1-terra", input = 1, output = 5, long = { 2, 7.5 } },
+    openai { "gpt-6-luna", input = 0.1, output = 0.5, long = { 0.2, 0.75 } },
+    gemini { "gemini-4-carbon", input = 4, output = 20 },
+    gemini { "gemini-4-neon", input = 3, output = 15 },
+    gemini { "gemini-4-hydrogen", input = 1.5, output = 7.5 },
+    -- The two Flash models are on promotional pricing until 2026-12-31; from
+    -- 2027-01-01 they cost input = 1.5, output = 7.5.
+    gemini { "gemini-3.8-flash", input = 0.75, output = 3.75 },
+    gemini { "gemini-3.6-flash", input = 0.75, output = 3.75 },
+    gemini { "gemini-3.5-flash-lite", input = 0.3, output = 2.5 },
+    gemini { "gemini-3.1-flash-lite", input = 0.25, output = 1.5 },
+}
+
+-- Requests run in parallel up to the server's slot count (llama-server -np);
+-- set a number to override (1: one at a time).
+-- gauntlet.parallel = 4
+-- Each conversation is pinned to a llama.cpp slot (id_slot) so its prompt
+-- cache is reused; false lets the server pick.
+-- gauntlet.slot_pinning = true
+
+-- /config opens this session's overrides (Lua run after this file) in this
+-- editor; the file path is appended to the command.
+-- gauntlet.editor = "vim"   -- e.g. "nvim", "code --wait"
+
+-- /team default asks how many of each role to start; these are the defaults.
+-- gauntlet.team_counts = { developer = 2, tester = 1 }
+-- How developers, testers and drivers use the scrummaster's board (also in that
+-- form): "follow" (board tasks + small direct requests), "strict" (board tasks
+-- only) or "ignore" (free hand; the board just tracks).
+-- gauntlet.team_board = "strict"   -- the default
 
 -- The chat is a coding agent with built-in read / write / edit / bash tools,
 -- confined to the directory gauntlet is launched from. Shift+Tab cycles the mode:
 -- manual (asks before every write, edit and command) → auto (never asks) →
 -- plan (read-only; drafts a plan). `allow` lists command prefixes that run
 -- without asking in manual mode (only plain commands: no ; && | $ etc.).
--- bash runs in a Landlock sandbox: it can read anything but write only in the
--- working directory, /tmp and `writable` (e.g. writable = { "~/.cargo" });
--- `sandbox = false` runs it unconfined. Remove this table for a plain chat.
+-- bash runs in a Landlock + seccomp sandbox: it can read anything but write only
+-- in the working directory, /tmp and `writable` (e.g. writable = { "~/.cargo" }),
+-- and secret-looking environment variables are removed (`keep_env` lists ones to
+-- keep). `network` limits outgoing TCP: "all" (default), "web" (80, 443), "none"
+-- or { ports }. `limits` caps resources (default { cpu = 3600, file_size =
+-- "16G" }; also processes, memory; false turns one off). `reads = "project"`
+-- lets it read only the project, writable and system dirs, and toolchains (add
+-- more with `readable`). `isolate = true` runs each command in its own
+-- namespaces: empty home (toolchains kept), private /tmp and PIDs, and `hide`
+-- files (default .env, .env.*) read as empty; with it, `network = "none"` means
+-- no network at all and `network = { hosts = { "crates.io" } }` allows only
+-- those hosts, through a proxy. `review = true` (with isolate) keeps the agent's
+-- changes in an overlay until /apply (/diff shows them). `sandbox = "podman"`
+-- (podman = { image }) or `sandbox = "vm"` (vm = { memory, cpus }) run bash in a
+-- container or a micro-VM instead. `sandbox = false` runs bash unconfined. Remove this table for a plain chat.
 gauntlet.agent = {
     mode  = "manual",
     allow = { "ls", "git status", "git diff", "cargo build", "cargo test" },
 }
 
+-- Requests per prompt before the chat pauses (the team's agents follow it too).
+gauntlet.chat = { max_turns = 4096 }
+
 -- Chat settings (all optional). `tools` use the task tool format; with a
--- handler the reply continues with its result (up to `max_turns` requests),
+-- handler the reply continues with its result (up to `max_turns` requests per prompt: 50 with the agent, 8 without),
 -- without one the reply stops at the call.
 -- gauntlet.chat = {
---     system = "You are concise.", max_tokens = 4096, temperature = 0.7, max_turns = 8,
+--     system = "You are concise.", max_tokens = 4096, temperature = 0.7, max_turns = 4096,
+--     auto_compact = 0.8,   -- summarize older messages at 80% of the context window (false: off)
 --     tools = {
 --         { name = "get_time", description = "Current local time",
 --           handler = function() return os.date("%Y-%m-%d %H:%M") end },
 --     },
 -- }
+--
+-- System prompts from prompts/ (see prompts/README.md), chosen per prompt: the
+-- status line shows the pick (e.g. ◆ agent-default+debugger (rule)), /prompt
+-- shows or pins one, and /system <text> still overrides it. `router` decides
+-- how they're chosen:
+--   "lua"    -- the rules in `pick` only (instant, free; the default without this block)
+--   "llm"    -- a model chooses from `catalog` before every prompt
+--   "hybrid" -- the rules first; the model when they return nil
+--   "dmodel" -- the rules first; when they return nil, a decision model
+--               classifies the prompt as a catalog name or "none" (on a
+--               llama.cpp server: thinking off, answers forced by a grammar;
+--               ~1.2 s on qwen4-35b-a3b, 81/86 right on prompts/routes.tsv)
+-- `router_model` is a gauntlet.models name for those requests (default: the
+-- chat's model; a small, cheap one is enough). The rule-based pick is redone
+-- when the mode changes. Remove this block to use gauntlet.chat.system as is.
+local ok, prompts = pcall(dofile, "prompts/init.lua")   -- relative to the launch directory
+if ok then
+    gauntlet.prompts = {
+        router  = "dmodel",                     -- "lua" | "llm" | "hybrid" | "dmodel"
+        -- router_model = "gemini-3.5-flash-lite",
+        load    = prompts.load,
+        pick    = dofile("prompts/select.lua"),
+        default = { "agent-default" },
+        catalog = prompts.catalog(),
+    }
+end
 
 -- Add tasks below; with the TUI open, saving this file runs them. For
 -- examples of every option, see tests/smoke.lua.

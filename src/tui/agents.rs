@@ -1,0 +1,680 @@
+//! Background agents (`app.spawn` from modules, e.g. `/team`): each has its
+//! own conversation (a `Chat`, so the Team view can show its transcript),
+//! its own `Workspace` on the main agent's root and sandbox, and module
+//! tools whose handlers stay in the Lua instance that spawned it. They never
+//! ask for approval (mode `Auto`), or only read (mode `Plan`). Their requests
+//! queue behind the main chat's; their tool calls run one at a time, bash on
+//! its own thread. Mail (`gauntlet.wake`) arriving mid-turn waits for the
+//! next turn boundary.
+
+use super::*;
+
+/// How much of the Team view's right side a module's board takes; b cycles
+/// compact → full → hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoardSize {
+    /// Above the transcript, at most 2/5 of the height.
+    Compact,
+    /// The whole right side, instead of the transcript.
+    Full,
+    Hidden,
+}
+
+impl BoardSize {
+    fn next(self) -> Self {
+        match self {
+            BoardSize::Compact => BoardSize::Full,
+            BoardSize::Full => BoardSize::Hidden,
+            BoardSize::Hidden => BoardSize::Compact,
+        }
+    }
+
+    /// The footer's label for what b does next.
+    fn key_label(self) -> &'static str {
+        match self.next() {
+            BoardSize::Compact => "board",
+            BoardSize::Full => "full board",
+            BoardSize::Hidden => "hide board",
+        }
+    }
+}
+
+pub(super) struct BackgroundAgent {
+    pub(super) name: String,
+    pub(super) chat: Chat,
+    pub(super) workspace: Workspace,
+    tools: Vec<config::Tool>,
+    schemas: Vec<Value>,
+    /// The spawner's addition to the system prompt.
+    system: String,
+    mode: Mode,
+    /// A `gauntlet.models` name it runs on; `None` follows the chat's model.
+    pub(super) model: Option<String>,
+    /// Keeps the handlers' Lua instance alive across config reloads.
+    lua: mlua::Lua,
+    max_turns: u32,
+    /// Messages that arrived while it was busy.
+    inbox: Vec<String>,
+    state: AgentState,
+}
+
+enum AgentState {
+    Idle,
+    /// Waiting for the reply to this job.
+    Thinking(u64),
+    /// Working through a reply's tool calls.
+    Tools(AgentBatch),
+    Stopped,
+}
+
+struct AgentBatch {
+    calls: Vec<ToolCall>,
+    results: Vec<String>,
+    /// Transcript entry of the running bash command.
+    entry: usize,
+    bash: Option<(u64, BashHandle)>,
+}
+
+impl BackgroundAgent {
+    /// idle, working or stopped.
+    pub(super) fn status(&self) -> &'static str {
+        match self.state {
+            AgentState::Idle => "idle",
+            AgentState::Thinking(_) | AgentState::Tools(_) => "working",
+            AgentState::Stopped => "stopped",
+        }
+    }
+
+    fn extras(&self) -> chat::Extras {
+        let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash);
+        if !self.system.is_empty() {
+            system = format!("{system}\n\n{}", self.system);
+        }
+        let mut tools = agent::schemas(self.mode);
+        tools.extend(self.schemas.iter().cloned());
+        chat::Extras { system: Some(system), tools: Some(Value::Array(tools)) }
+    }
+}
+
+impl App {
+    pub(super) fn agent_infos(&self) -> Vec<modules::AgentInfo> {
+        self.agents
+            .iter()
+            .map(|a| modules::AgentInfo { name: a.name.clone(), status: a.status().into(), model: self.config.targets[self.agent_target(a)].name.clone() })
+            .collect()
+    }
+
+    /// The target an agent's next request goes to: its own model, or the
+    /// chat's (also when its model was removed from the config).
+    pub(super) fn agent_target(&self, agent: &BackgroundAgent) -> usize {
+        agent.model.as_ref().and_then(|m| self.config.targets.iter().position(|t| t.name == *m)).unwrap_or(self.target)
+    }
+
+    /// `app.set_model`: put one agent (or all) on a model, or back on the chat's.
+    pub(super) fn set_agent_model(&mut self, name: Option<&str>, model: Option<String>) {
+        if let Some(m) = &model {
+            if !self.config.targets.iter().any(|t| t.name == *m) {
+                return self.chat.info(format!("no model called {m} (see /models)"));
+            }
+        }
+        let mut changed = Vec::new();
+        let label = model.as_deref().unwrap_or("the chat's model").to_string();
+        for a in self.agents.iter_mut().filter(|a| name.is_none_or(|n| n == a.name)) {
+            a.model = model.clone();
+            a.chat.info(format!("model → {label}"));
+            changed.push(a.name.clone());
+        }
+        match (changed.is_empty(), name) {
+            (true, Some(n)) => self.chat.info(format!("no agent called {n}")),
+            (true, None) => self.chat.info("no agents"),
+            _ => self.chat.info(format!("{} → {} (from the next request)", changed.join(", "), model.as_deref().unwrap_or("the chat's model"))),
+        }
+    }
+
+    fn agent_index(&self, name: &str) -> Option<usize> {
+        self.agents.iter().position(|a| a.name == name)
+    }
+
+    pub(super) fn spawn_agent(&mut self, spec: modules::SpawnSpec) {
+        let Some(main) = &self.workspace else {
+            return self.chat.info("can't spawn agents without the agent (gauntlet.agent in the config)");
+        };
+        if self.agent_index(&spec.name).is_some() {
+            return self.chat.info(format!("there's already an agent called {}", spec.name));
+        }
+        if let Some(m) = spec.model.as_ref().filter(|m| !self.config.targets.iter().any(|t| t.name == **m)) {
+            return self.chat.info(format!("can't spawn {}: no model called {m} (see /models)", spec.name));
+        }
+        let mut workspace = Workspace::new(main.root.clone(), main.bash.clone());
+        workspace.set_overlay(main.overlay.clone());
+        let mut chat = Chat::default();
+        let mode = if spec.mode == Mode::Plan { "plan (read-only)" } else { "auto (no approvals)" };
+        let on = spec.model.as_deref().unwrap_or("the chat's model");
+        chat.info(format!("agent {} · {mode} · {on} · in {}", spec.name, workspace.root.display()));
+        self.agents.push(BackgroundAgent {
+            name: spec.name,
+            model: spec.model,
+            chat,
+            workspace,
+            tools: spec.tools,
+            schemas: spec.schemas,
+            system: spec.system,
+            mode: spec.mode,
+            lua: spec.lua,
+            max_turns: spec.max_turns.unwrap_or(self.config.chat.max_turns),
+            inbox: Vec::new(),
+            state: AgentState::Idle,
+        });
+        if !spec.prompt.is_empty() {
+            let i = self.agents.len() - 1;
+            self.agent_send(i, spec.prompt);
+        }
+    }
+
+    /// Mail (or any message) for an agent: starts it if idle, otherwise it
+    /// waits for the next turn. Stopped agents keep it for later.
+    pub(super) fn wake_agent(&mut self, name: &str, text: String) {
+        let Some(i) = self.agent_index(name) else {
+            return self.chat.info(format!("message for unknown agent {name}"));
+        };
+        match self.agents[i].state {
+            AgentState::Idle => self.agent_send(i, text),
+            _ => self.agents[i].inbox.push(text),
+        }
+    }
+
+    pub(super) fn stop_agents(&mut self, name: Option<&str>) {
+        for i in 0..self.agents.len() {
+            if name.is_some_and(|n| n != self.agents[i].name) {
+                continue;
+            }
+            let a = &mut self.agents[i];
+            match std::mem::replace(&mut a.state, AgentState::Stopped) {
+                AgentState::Thinking(id) => {
+                    a.chat.stopped();
+                    self.cancelled.lock().unwrap().insert(id);
+                }
+                AgentState::Tools(batch) => {
+                    if let Some((_, handle)) = batch.bash {
+                        handle.kill();
+                    }
+                    // Keep the history valid.
+                    let mut results = batch.results;
+                    results.resize(batch.calls.len(), "(not run: the agent was stopped)".into());
+                    a.chat.tool_results(&batch.calls, &results);
+                }
+                AgentState::Idle | AgentState::Stopped => {}
+            }
+            a.chat.info("stopped");
+        }
+    }
+
+    pub(super) fn dismiss_agents(&mut self) {
+        self.stop_agents(None);
+        self.agents.clear();
+        self.agent_sel = 0;
+        if self.view == View::Team {
+            self.view = View::Chat;
+        }
+    }
+
+    /// Start a turn with a new user message.
+    fn agent_send(&mut self, i: usize, text: String) {
+        let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let a = &mut self.agents[i];
+        let extras = a.extras();
+        let request = a.chat.begin(text, &model, &self.config.chat, extras);
+        let id = self.queue_agent_job(i, request);
+        self.agents[i].state = AgentState::Thinking(id);
+    }
+
+    fn queue_agent_job(&mut self, i: usize, request: Request) -> u64 {
+        let (name, index) = (self.agents[i].name.clone(), self.agent_target(&self.agents[i]));
+        let target = &self.config.targets[index];
+        let affinity = format!("agent:{name}");
+        let id = self.next_id;
+        self.next_id += 1;
+        // Behind the main chat's requests (those jump the queue).
+        self.jobs.push(Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity, slot: None }, false);
+        self.track(id, Source::Agent(name), index);
+        id
+    }
+
+    /// Route a worker or bash report to the agent it belongs to; the report
+    /// back if it isn't an agent's.
+    pub(super) fn agent_report(&mut self, report: Report) -> Option<Report> {
+        let owner = |agents: &[BackgroundAgent], id: u64| {
+            agents.iter().position(|a| match &a.state {
+                AgentState::Thinking(job) => *job == id,
+                AgentState::Tools(b) => b.bash.as_ref().is_some_and(|(bash, _)| *bash == id),
+                _ => false,
+            })
+        };
+        let id = match &report {
+            Report::Started(id) | Report::Delta(id, ..) | Report::Finished(id, _) | Report::ToolOutput(id, _) | Report::ToolDone(id, _) => *id,
+            Report::ServerProps(..) => return Some(report),
+        };
+        let Some(i) = owner(&self.agents, id) else { return Some(report) };
+        match report {
+            Report::Started(_) => self.agents[i].chat.started(),
+            Report::Delta(_, kind, text) => self.agents[i].chat.delta(kind, &text),
+            Report::Finished(_, result) => {
+                self.agent_finished(i, result);
+            }
+            Report::ToolOutput(_, chunk) => {
+                if let AgentState::Tools(b) = &self.agents[i].state {
+                    let entry = b.entry;
+                    if let Some(e) = self.agents[i].chat.tool_mut(entry) {
+                        e.output.push_str(&chunk);
+                    }
+                }
+            }
+            Report::ToolDone(_, result) => {
+                if let AgentState::Tools(b) = &mut self.agents[i].state {
+                    let entry = b.entry;
+                    b.bash = None;
+                    b.results.push(result.clone());
+                    if let Some(e) = self.agents[i].chat.tool_mut(entry) {
+                        e.status = if result.starts_with("exit code 0\n") { ToolStatus::Done } else { ToolStatus::Failed };
+                        e.output = result;
+                    }
+                }
+                self.agent_advance(i);
+            }
+            Report::ServerProps(..) => unreachable!("returned above"),
+        }
+        None
+    }
+
+    fn agent_finished(&mut self, i: usize, result: Result<Outcome, String>) {
+        let a = &mut self.agents[i];
+        let calls = a.chat.finish(result);
+        if calls.is_empty() {
+            a.state = AgentState::Idle;
+            // Mail that came in meanwhile starts the next turn.
+            if !a.inbox.is_empty() {
+                let mail = a.inbox.drain(..).collect::<Vec<_>>().join("\n\n");
+                self.agent_send(i, mail);
+            }
+            return;
+        }
+        a.state = AgentState::Tools(AgentBatch { calls, results: Vec::new(), entry: 0, bash: None });
+        self.agent_advance(i);
+    }
+
+    /// Answer the current tool calls in order until a bash command runs;
+    /// then send the next turn.
+    fn agent_advance(&mut self, i: usize) {
+        loop {
+            let a = &mut self.agents[i];
+            let AgentState::Tools(batch) = &mut a.state else { return };
+            if batch.bash.is_some() {
+                return;
+            }
+            let n = batch.results.len();
+            if n == batch.calls.len() {
+                let AgentState::Tools(batch) = std::mem::replace(&mut a.state, AgentState::Idle) else { unreachable!() };
+                a.chat.tool_results(&batch.calls, &batch.results);
+                if !a.inbox.is_empty() {
+                    a.chat.note(a.inbox.drain(..).collect::<Vec<_>>().join("\n\n"));
+                }
+                if a.chat.turns >= a.max_turns {
+                    a.chat.info(format!("paused after {} requests (max_turns); a message wakes it again", a.max_turns));
+                    return;
+                }
+                let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+                let a = &mut self.agents[i];
+                let extras = a.extras();
+                let request = a.chat.next(&model, &self.config.chat, extras);
+                let id = self.queue_agent_job(i, request);
+                self.agents[i].state = AgentState::Thinking(id);
+                return;
+            }
+            let call = batch.calls[n].clone();
+
+            // Module tools (e.g. send_message) run right away.
+            if let Some(tool) = a.tools.iter().find(|t| t.name == call.name) {
+                let result = match &tool.handler {
+                    Some(h) => convo::call_handler(&a.lua, h, &call),
+                    None => "(this tool has no handler)".to_string(),
+                };
+                let mut entry = ToolEntry::new(format!("{}({})", call.name, call.arguments), ToolStatus::Done);
+                entry.output = result.clone();
+                a.chat.push_tool(entry);
+                if let AgentState::Tools(b) = &mut a.state {
+                    b.results.push(result);
+                }
+                continue;
+            }
+
+            let prepared = a.workspace.prepare(&call.name, &call.arguments, a.mode);
+            let result = match prepared {
+                None => {
+                    let mut e = ToolEntry::new(format!("{} {}", call.name, call.arguments), ToolStatus::Failed);
+                    e.output = format!("unknown tool {}", call.name);
+                    a.chat.push_tool(e);
+                    format!("error: unknown tool `{}`", call.name)
+                }
+                Some(Prepared::Done { summary, result, ok }) => {
+                    let mut e = ToolEntry::new(summary, if ok { ToolStatus::Done } else { ToolStatus::Failed });
+                    if !ok {
+                        e.output = result.clone();
+                    }
+                    a.chat.push_tool(e);
+                    result
+                }
+                Some(Prepared::Change(change)) => {
+                    let verb = if change.old.is_none() { "create" } else { change.tool };
+                    let mut e = ToolEntry::new(format!("{verb} {}  {}", change.shown, change.stat()), ToolStatus::Done);
+                    e.diff = change.diff.clone();
+                    let text = match a.workspace.apply(&change) {
+                        Ok(text) => text,
+                        Err(err) => {
+                            e.status = ToolStatus::Failed;
+                            format!("error: {err}")
+                        }
+                    };
+                    e.output = text.lines().next().unwrap_or("").to_string();
+                    a.chat.push_tool(e);
+                    text
+                }
+                Some(Prepared::Bash { command, timeout }) => {
+                    let entry = a.chat.push_tool(ToolEntry::new(format!("bash  {command}"), ToolStatus::Running(Instant::now())));
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    let a = &mut self.agents[i];
+                    let (out_tx, done_tx) = (self.report_tx.clone(), self.report_tx.clone());
+                    let spawned = agent::spawn_bash(
+                        &command,
+                        &a.workspace.bash,
+                        &a.workspace.root,
+                        timeout,
+                        move |chunk| {
+                            let _ = out_tx.send(Report::ToolOutput(id, chunk));
+                        },
+                        move |result| {
+                            let _ = done_tx.send(Report::ToolDone(id, result));
+                        },
+                    );
+                    match spawned {
+                        Ok(handle) => {
+                            if let AgentState::Tools(b) = &mut a.state {
+                                b.entry = entry;
+                                b.bash = Some((id, handle));
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            if let Some(e) = a.chat.tool_mut(entry) {
+                                e.status = ToolStatus::Failed;
+                                e.output = err.clone();
+                            }
+                            format!("error: {err}")
+                        }
+                    }
+                }
+            };
+            if let AgentState::Tools(b) = &mut self.agents[i].state {
+                b.results.push(result);
+            }
+        }
+    }
+
+    // ---- Team view ---------------------------------------------------------
+
+    pub(super) fn team_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let count = self.agents.len();
+        match key.code {
+            KeyCode::Char('c') if ctrl => return true,
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc | KeyCode::Char('i') => self.view = View::Chat,
+            KeyCode::Char('t') if ctrl => self.next_view(),
+            KeyCode::Char('j') | KeyCode::Down if count > 0 => self.agent_sel = (self.agent_sel + 1).min(count - 1),
+            KeyCode::Char('k') | KeyCode::Up => self.agent_sel = self.agent_sel.saturating_sub(1),
+            KeyCode::PageUp | KeyCode::Char('K') => {
+                if let Some(a) = self.agents.get_mut(self.agent_sel) {
+                    a.chat.scroll_by(-10);
+                }
+            }
+            KeyCode::PageDown | KeyCode::Char('J') => {
+                if let Some(a) = self.agents.get_mut(self.agent_sel) {
+                    a.chat.scroll_by(10);
+                }
+            }
+            KeyCode::Char('x') => {
+                if let Some(name) = self.agents.get(self.agent_sel).map(|a| a.name.clone()) {
+                    self.stop_agents(Some(&name));
+                }
+            }
+            KeyCode::Char('b') => self.board_size = self.board_size.next(),
+            // `/` (as in /model) or m: pick the selected agent's model.
+            KeyCode::Char('/') | KeyCode::Char('m') => {
+                if let Some(name) = self.agents.get(self.agent_sel).map(|a| a.name.clone()) {
+                    self.open_model_picker(Some(name));
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(super) fn draw_team(&mut self, frame: &mut Frame) {
+        let [body, footer] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(frame.area());
+        let [list, detail] = Layout::horizontal([Constraint::Length(36), Constraint::Min(0)]).areas(body);
+        // A module's board (/team's TODO / INPROGRESS / BLOCKED / DONE) above the
+        // transcript, or instead of it at full size (`None`: no transcript).
+        let detail = match self.board.as_ref().filter(|_| self.board_size != BoardSize::Hidden) {
+            Some(board) if self.board_size == BoardSize::Full => {
+                draw_board(frame, detail, board);
+                None
+            }
+            Some(board) => {
+                let width = (detail.width / board.len().max(1) as u16).saturating_sub(2) as usize;
+                let tallest = board.iter().map(|c| board_lines(c, width).len()).max().unwrap_or(0) as u16;
+                let height = (tallest + 2).max(4).min(detail.height * 2 / 5);
+                let [top, rest] = Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(detail);
+                draw_board(frame, top, board);
+                Some(rest)
+            }
+            None => Some(detail),
+        };
+        let spinner = self.spinner();
+        self.agent_sel = self.agent_sel.min(self.agents.len().saturating_sub(1));
+
+        let rows: Vec<Line> = self
+            .agents
+            .iter()
+            .enumerate()
+            .map(|(n, a)| {
+                let (icon, style) = match a.status() {
+                    "working" => (spinner.to_string(), Style::new().yellow()),
+                    "idle" => ("●".to_string(), Style::new().green()),
+                    _ => ("⊘".to_string(), Style::new().dark_gray()),
+                };
+                let marker = if n == self.agent_sel { "▶ " } else { "  " };
+                let mut spans = vec![Span::raw(marker), Span::styled(format!("{icon} "), style), Span::raw(a.name.clone()).bold()];
+                spans.push(format!("  {}", a.status()).dark_gray());
+                spans.push(format!(" · {}", self.config.targets[self.agent_target(a)].name).dark_gray());
+                if !a.inbox.is_empty() {
+                    spans.push(format!(" ✉{}", a.inbox.len()).yellow());
+                }
+                Line::from(spans)
+            })
+            .collect();
+        let block = Block::bordered().title(format!(" team ({}) ", self.agents.len()));
+        let inner = block.inner(list);
+        frame.render_widget(block, list);
+        // A module's progress (/team's story points) in the list's bottom lines.
+        let inner = match &self.progress {
+            Some(p) if inner.height > 2 => {
+                let [rows, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
+                frame.render_widget(Paragraph::new(progress_lines(p, bar.width as usize)), bar);
+                rows
+            }
+            _ => inner,
+        };
+        frame.render_widget(Paragraph::new(rows), inner);
+
+        let model = self.agents.get(self.agent_sel).map_or(self.target, |a| self.agent_target(a));
+        let model = self.config.targets[model].name.clone();
+        let show_reasoning = self.show_reasoning;
+        match (detail, self.agents.get_mut(self.agent_sel)) {
+            (None, _) => {}
+            (Some(detail), None) => frame.render_widget(
+                Paragraph::new("no agents — /team <one step per line> spawns a team").dark_gray().block(Block::bordered()),
+                detail,
+            ),
+            (Some(detail), Some(a)) => {
+                let block = Block::bordered().title(Line::from(vec![format!(" {} ", a.name).bold(), format!("{} ", a.status()).dark_gray(), format!("· {model} ").dark_gray()]));
+                let inner = block.inner(detail);
+                frame.render_widget(block, detail);
+                let ctx = chat::Ctx {
+                    model: &model,
+                    tools: 0,
+                    spinner,
+                    show_reasoning,
+                    busy: false,
+                    mode: None,
+                    status: Line::default(),
+                    commands: Vec::new(),
+                };
+                a.chat.draw_transcript(frame, inner, &ctx);
+            }
+        }
+        let mut keys = vec![("esc", "chat"), ("j/k", "agent"), ("/", "model"), ("pgup/pgdn", "scroll"), ("x", "stop"), ("ctrl+t", "tasks"), ("q", "quit")];
+        if self.board.is_some() {
+            keys.insert(3, ("b", self.board_size.key_label()));
+        }
+        let spans: Vec<Span> = keys.iter().flat_map(|(k, v)| [format!(" {k} ").black().on_cyan(), format!(" {v} ").into()]).collect();
+        frame.render_widget(Line::from(spans), footer);
+    }
+}
+
+/// A board as columns side by side, each titled with its item count. An
+/// item's first line is its title, the rest (e.g. a note) dim; items that
+/// don't fit show as "+N more".
+fn draw_board(frame: &mut Frame, area: Rect, board: &[modules::BoardColumn]) {
+    if board.is_empty() {
+        return;
+    }
+    let columns = Layout::horizontal(board.iter().map(|_| Constraint::Ratio(1, board.len() as u32))).split(area);
+    for (column, area) in board.iter().zip(columns.iter()) {
+        let color = match column.title.to_uppercase().as_str() {
+            "INPROGRESS" | "IN PROGRESS" | "DOING" => Color::Yellow,
+            "BLOCKED" => Color::Red,
+            "DONE" => Color::Green,
+            _ => Color::Cyan,
+        };
+        let block = Block::bordered()
+            .border_style(Style::new().fg(color).add_modifier(Modifier::DIM))
+            .title(Line::from(vec![format!(" {} ", column.title).fg(color).bold(), format!("{} ", column.items.len()).dark_gray()]));
+        let inner = block.inner(*area);
+        let mut lines: Vec<Line> = Vec::new();
+        for (n, item) in column.items.iter().enumerate() {
+            let item_lines = item_lines(item, inner.width as usize);
+            // Keep a line for "+N more" when not everything fits.
+            let left = column.items.len() - n;
+            if lines.len() + item_lines.len() > (inner.height as usize).saturating_sub(usize::from(left > 1 && inner.height > 1)) {
+                lines.push(format!("+{left} more").dark_gray().into());
+                break;
+            }
+            lines.extend(item_lines);
+        }
+        frame.render_widget(block, *area);
+        frame.render_widget(Paragraph::new(lines), inner);
+    }
+}
+
+/// A progress bar's two lines: "8/13 story points · 61%" over a bar, or, once
+/// everything is done, a green "✔ all 13 story points done" over a full bar.
+fn progress_lines(p: &modules::Progress, width: usize) -> Vec<Line<'static>> {
+    let unit = if p.unit.is_empty() { String::new() } else { format!(" {}", p.unit) };
+    if p.total > 0 && p.done >= p.total {
+        return vec![format!("✔ all {}{unit} done", p.total).green().bold().into(), "█".repeat(width).green().into()];
+    }
+    let filled = if p.total == 0 { 0 } else { width * p.done as usize / p.total as usize };
+    let pct = if p.total == 0 { 0 } else { p.done * 100 / p.total };
+    vec![
+        Line::from(vec![format!("{}/{}{unit}", p.done, p.total).bold(), format!(" · {pct}%").dark_gray()]),
+        Line::from(vec!["█".repeat(filled).cyan(), "░".repeat(width - filled).dark_gray()]),
+    ]
+}
+
+/// An item's lines, word-wrapped to `width`: its first line as is, the rest
+/// (owner, notes) indented and dim.
+fn item_lines(item: &str, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for (k, line) in item.lines().enumerate() {
+        let indent = if k == 0 { "" } else { "  " };
+        for chunk in wrap(line, width.saturating_sub(indent.len()).max(4)) {
+            let text = format!("{indent}{chunk}");
+            out.push(if k == 0 { Line::from(text) } else { Line::from(text).dark_gray() });
+        }
+    }
+    out
+}
+
+/// All of a column's item lines at `width` (for sizing the board).
+fn board_lines(column: &modules::BoardColumn, width: usize) -> Vec<Line<'static>> {
+    column.items.iter().flat_map(|i| item_lines(i, width)).collect()
+}
+
+/// Greedy word wrap; words longer than `width` are split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let mut word: Vec<char> = word.chars().collect();
+        loop {
+            let line = lines.last_mut().unwrap();
+            let used = line.chars().count();
+            let space = usize::from(used > 0);
+            if used + space + word.len() <= width {
+                if space == 1 {
+                    line.push(' ');
+                }
+                line.extend(word.iter());
+                break;
+            }
+            if used > 0 {
+                lines.push(String::new());
+                continue;
+            }
+            // A word longer than the whole line: split it.
+            let rest = word.split_off(width);
+            line.extend(word.iter());
+            word = rest;
+            lines.push(String::new());
+        }
+    }
+    if lines.last().is_some_and(|l| l.is_empty()) && lines.len() > 1 {
+        lines.pop();
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{progress_lines, wrap};
+    use crate::modules::Progress;
+
+    #[test]
+    fn wrap_breaks_on_words_and_splits_long_ones() {
+        assert_eq!(wrap("#1 Parse the --version flag", 12), ["#1 Parse the", "--version", "flag"]);
+        assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(wrap("", 10), [""]);
+    }
+
+    #[test]
+    fn progress_shows_points_and_completion() {
+        let text = |done, total| {
+            progress_lines(&Progress { done, total, unit: "story points".into() }, 10)
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(text(4, 8), ["4/8 story points · 50%", "█████░░░░░"]);
+        assert_eq!(text(0, 0), ["0/0 story points · 0%", "░░░░░░░░░░"]);
+        assert_eq!(text(8, 8), ["✔ all 8 story points done", "██████████"]);
+    }
+}

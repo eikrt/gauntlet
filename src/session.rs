@@ -57,6 +57,16 @@ impl Session {
         Session { id, started, path }
     }
 
+    /// The saved session's file (the overlay of `review` sits next to it).
+    pub fn file(&self) -> &Path {
+        &self.path
+    }
+
+    /// The session config (`/config`) next to the saved session.
+    pub fn config_path(&self) -> PathBuf {
+        self.path.with_extension("lua")
+    }
+
     /// Write the conversation (temp file + rename, so a crash never leaves
     /// a half-written session). Nothing is written for an empty one.
     pub fn save(&self, cwd: &Path, model: &str, messages: &[Value]) -> Result<(), String> {
@@ -131,6 +141,38 @@ pub fn load(path: &Path) -> Result<Loaded, String> {
     })
 }
 
+/// Prompts kept for ↑ across sessions (most recent last).
+const HISTORY_KEEP: usize = 1000;
+const HISTORY_FILE: &str = "prompt-history.jsonl";
+
+/// Earlier prompts typed in this directory, oldest first, from every
+/// session (one JSON string per line, so multi-line prompts survive).
+pub fn load_history(dir: &Path) -> Vec<String> {
+    let path = dir.join(HISTORY_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    let mut prompts: Vec<String> = text.lines().filter_map(|l| serde_json::from_str::<String>(l).ok()).collect();
+    prompts.dedup();
+    if prompts.len() > HISTORY_KEEP {
+        prompts.drain(..prompts.len() - HISTORY_KEEP);
+        // Trim the file too, so it doesn't grow forever.
+        let lines: Vec<String> = prompts.iter().map(|p| Value::from(p.as_str()).to_string()).collect();
+        let _ = std::fs::write(&path, lines.join("\n") + "\n");
+    }
+    prompts
+}
+
+/// Append a prompt to this directory's history.
+pub fn append_history(dir: &Path, prompt: &str) -> Result<(), String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't save prompt history: {e}"))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(HISTORY_FILE))
+        .map_err(|e| format!("can't save prompt history: {e}"))?;
+    writeln!(file, "{}", Value::from(prompt)).map_err(|e| format!("can't save prompt history: {e}"))
+}
+
 /// Format a UNIX time in local time with a strftime pattern.
 pub fn local_time(secs: u64, pattern: &str) -> String {
     let t = secs as libc::time_t;
@@ -172,6 +214,17 @@ mod tests {
         assert_eq!(loaded.messages, messages);
         assert_eq!(loaded.model.as_deref(), Some("qwen"));
         assert_eq!(dir_key(), "-work");
+    }
+
+    #[test]
+    fn prompt_history_survives_and_keeps_multiline_prompts() {
+        let dir = std::env::temp_dir().join(format!("gauntlet-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_history(&dir).is_empty());
+        for p in ["first", "two\nlines", "two\nlines", "last"] {
+            append_history(&dir, p).unwrap();
+        }
+        assert_eq!(load_history(&dir), ["first", "two\nlines", "last"]);
     }
 
     fn dir_key() -> String {
