@@ -126,9 +126,10 @@ impl App {
     pub(super) fn dashboard_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('q') => return true,
+            // ctrl+c quits only from the chat (with an empty prompt).
             KeyCode::Esc | KeyCode::Char('i') => self.view = View::Chat,
+            KeyCode::Char('c') if ctrl => self.view = View::Chat,
             KeyCode::Char('t') if ctrl => self.next_view(),
             KeyCode::Char('j') | KeyCode::Down => self.usage_scroll = self.usage_scroll.saturating_add(1),
             KeyCode::Char('k') | KeyCode::Up => self.usage_scroll = self.usage_scroll.saturating_sub(1),

@@ -32,18 +32,28 @@ pub struct ToolCall {
 /// (which inherit that environment) never see the API keys.
 static DOTENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 
-/// Load `<dir>/.env`, replacing what an earlier load read (a config reload
-/// re-reads it). A missing file is fine. Returns how many variables it set.
-pub fn load_dotenv(dir: &Path) -> Result<usize, String> {
-    let path = dir.join(".env");
-    let vars = match std::fs::read_to_string(&path) {
-        Ok(text) => parse_dotenv(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
+/// Load `<dir>/.env` for each of `dirs` (an earlier one wins for a variable
+/// set in several), replacing what an earlier load read (a config reload
+/// re-reads them). A missing file is fine. Returns how many variables it set.
+pub fn load_dotenv(dirs: &[&Path]) -> Result<usize, String> {
+    let vars = read_dotenv(dirs)?;
     let n = vars.len();
     *DOTENV.lock().unwrap() = Some(vars);
     Ok(n)
+}
+
+/// The merged `.env` files of `dirs`, the first one winning.
+fn read_dotenv(dirs: &[&Path]) -> Result<HashMap<String, String>, String> {
+    let mut vars = HashMap::new();
+    for dir in dirs.iter().rev() {
+        let path = dir.join(".env");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => vars.extend(parse_dotenv(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(vars)
 }
 
 /// `KEY=value` lines; blank lines and `#` comments are skipped, `export ` is
@@ -177,7 +187,7 @@ pub fn complete(
 ) -> Result<Outcome, String> {
     let mut body = serde_json::json!({
         "model": model,
-        "messages": request.messages,
+        "messages": repair_tool_arguments(&request.messages),
         "max_tokens": request.max_tokens,
         "temperature": request.temperature,
         "stream": true,
@@ -264,6 +274,26 @@ pub fn complete(
         }
     }
     Ok(out)
+}
+
+/// The messages with every tool call's `arguments` made valid JSON. A reply
+/// cut off by `max_tokens` (or a model slip) can leave a call like
+/// `{"path": "src/main.rs"`; the tool already answered it with an error, but
+/// strict APIs reject the whole request while the history holds it, so it's
+/// sent as `{}`. Empty arguments (llama.cpp, for calls without parameters)
+/// become `{}` too.
+fn repair_tool_arguments(messages: &[Value]) -> Vec<Value> {
+    let mut messages = messages.to_vec();
+    for message in &mut messages {
+        for call in message.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(args) = call.pointer_mut("/function/arguments") {
+                if !args.as_str().is_some_and(|s| serde_json::from_str::<Value>(s).is_ok()) {
+                    *args = "{}".into();
+                }
+            }
+        }
+    }
+    messages
 }
 
 fn has_output(chunk: &Value) -> bool {
@@ -386,6 +416,19 @@ mod tests {
     }
 
     #[test]
+    fn broken_tool_arguments_are_sent_as_an_empty_object() {
+        let call = |args: &str| serde_json::json!({ "id": "c", "type": "function", "function": { "name": "read", "arguments": args } });
+        let messages = vec![
+            serde_json::json!({ "role": "user", "content": "hi" }),
+            serde_json::json!({ "role": "assistant", "content": "", "tool_calls": [call("{\"path\": \"src/main.rs\""), call(""), call("{\"path\":\"a\"}")] }),
+        ];
+        let fixed = repair_tool_arguments(&messages);
+        let args: Vec<_> = fixed[1]["tool_calls"].as_array().unwrap().iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
+        assert_eq!(args, ["{}", "{}", "{\"path\":\"a\"}"]);
+        assert_eq!(fixed[0], messages[0]);
+    }
+
+    #[test]
     fn dotenv_is_parsed_and_backs_the_environment() {
         let vars = parse_dotenv("# keys\nexport A_KEY=\"sk-a\"\nB_KEY = 'sk b'\n\nC_KEY=plain # not a comment\nnot a line\n#D_KEY=x\n");
         assert_eq!(vars.get("A_KEY").map(String::as_str), Some("sk-a"));
@@ -396,7 +439,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gauntlet-dotenv-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(".env"), "GAUNTLET_DOTENV_ONLY=sk-file\nGAUNTLET_DOTENV_BOTH=sk-file\n").unwrap();
-        assert_eq!(load_dotenv(&dir), Ok(2));
+        assert_eq!(load_dotenv(&[&dir]), Ok(2));
         // (Other tests load configs in parallel, which replaces the shared map,
         // so the lookup is checked against the parsed file directly.)
         let vars = parse_dotenv(&std::fs::read_to_string(dir.join(".env")).unwrap());
@@ -405,5 +448,14 @@ mod tests {
         // The real environment wins, and .env never reaches it (bash children inherit it).
         assert_eq!(secret_in("GAUNTLET_DOTENV_BOTH", Some(&vars)).as_deref(), Some("sk-env"));
         assert!(std::env::var("GAUNTLET_DOTENV_ONLY").is_err());
+
+        // A second directory (~/.gauntlet) fills in; the config's own .env wins.
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".env"), "GAUNTLET_DOTENV_BOTH=sk-home\nGAUNTLET_DOTENV_HOME=sk-home\n").unwrap();
+        let vars = read_dotenv(&[&dir, &home, &dir.join("missing")]).unwrap();
+        assert_eq!(vars.get("GAUNTLET_DOTENV_BOTH").map(String::as_str), Some("sk-file"));
+        assert_eq!(vars.get("GAUNTLET_DOTENV_HOME").map(String::as_str), Some("sk-home"));
+        assert_eq!(vars.len(), 3);
     }
 }

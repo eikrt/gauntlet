@@ -52,12 +52,24 @@ are a secondary view (ctrl+t) and the `--plain` / `report` commands.
 
 ```sh
 # start the model server (llama-server --alias qwen4-35b-a3b --port 8081 ...)
-cargo run                      # chat (config: gauntlet.lua in the cwd)
+cargo run                      # chat (config: ./gauntlet.lua, else ~/.gauntlet/gauntlet.lua)
 cargo run -- other.lua         # or pass a config path
 cargo run -- --continue        # reopen the last chat session in this directory
 cargo run -- --plain           # run the config's tasks non-interactively
 cargo run -- report            # task × model summary of results/*.jsonl
 ```
+
+Without a CONFIG argument, gauntlet uses `./gauntlet.lua`, else
+`~/.gauntlet/gauntlet.lua`, so it can be started in any project directory. If
+neither exists and you're at a terminal, it offers to create `~/.gauntlet` with
+the defaults built into the binary: `gauntlet.lua`, `modules/` (`/team`,
+`/wtree`), `prompts/` and `.env.example`. Files that already exist there are
+kept. Edit `~/.gauntlet/gauntlet.lua` to set your server and models.
+
+Everything that belongs to the config is found next to it: `modules/`, `.env`
+(API keys), `prompts/` (via `gauntlet.config_dir`) and `results/`. What belongs
+to the project follows the directory you start in: the agent's root, chat
+sessions and `GAUNTLET.md` / `AGENTS.md`.
 
 ## Chat
 
@@ -66,7 +78,8 @@ add a line; pasting multi-line text works. ↑/↓ recall earlier prompts, inclu
 ones from earlier (closed) sessions in the same directory. Esc
 stops a reply mid-stream, tab switches model, shift+tab the agent mode, ctrl+o shows or hides
 thinking, pgup/pgdn scroll, ctrl+u / ctrl+w delete the line / a word, ctrl+c
-clears the prompt or quits.
+clears the prompt, or quits when it's empty. In the other views and popups,
+ctrl+c goes back to the chat instead of quitting.
 
 The bottom line shows the model, its server and how full the context is, e.g.
 `ctx 12.3k/131k 9%`: tokens in the conversation (prompt + reply of the last
@@ -770,7 +783,8 @@ gauntlet.models = {
   an error naming it. Putting the key itself in `key` is rejected, so configs
   stay safe to share. The variable can be exported or put in a `.env` file
   (copy `.env.example`, which lists the three vendors' variables)
-  next to the config (`ANTHROPIC_API_KEY=sk-…`, one per line; `#` comments,
+  next to the config, or in `~/.gauntlet/.env` for any config that has no value
+of its own (`ANTHROPIC_API_KEY=sk-…`, one per line; `#` comments,
   `export` and quotes are fine; exported variables win). `.env` is
   gitignored and re-read on reload. Its values never enter gauntlet's
   environment, so the agent's bash commands don't inherit them, but the agent
@@ -828,10 +842,12 @@ tools may fail on it.
 - `modules/team.lua` — the `/team` command (agents with an inbox), as a module.
 - `src/tui/agents.rs` — background agents (`app.spawn`) and the Team view.
 - `src/input.rs` — multi-line prompt editor with soft wrapping.
+- `src/setup.rs` — default config lookup and first-run `~/.gauntlet` creation.
 - `tests/smoke.lua` — smoke test / example tasks for every option.
 - `gauntlet.lua` — default config: settings only, no tasks. Exposes:
   - `gauntlet.server` / `gauntlet.model` / `gauntlet.models` / `gauntlet.runs` /
     `gauntlet.results` / `gauntlet.chat` / `gauntlet.agent` — settings (defaults pre-filled by Rust)
+  - `gauntlet.config_dir` — the config's absolute directory, for loading files beside it
   - `task(name, { prompt | messages, system?, tools?, max_turns?, max_tokens?,
     temperature?, expect?, runs?, min_pass?, models? })` — register a task;
     the comment at the top of `gauntlet.lua` documents every option

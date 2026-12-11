@@ -67,11 +67,15 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 -- only needed when one is picked). The context window is 1M except for Haiku
 -- 4.5 (200K). Sampling parameters are rejected (400) by the Claude 5 models
 -- and Opus 4.7/4.8, so those drop `temperature` (`sampling = true` keeps it).
+-- `max_tokens` is raised from the chat's 4096 so that an agent's `write` of a
+-- whole file isn't cut off mid tool call.
 local function claude(m)
+    local params = { max_tokens = 32000 }
+    if not m.sampling then params.temperature = false end
     return {
         name = m[1], model = m[2], server = "https://api.anthropic.com/v1", key = "ANTHROPIC_API_KEY",
         context = m.context or 1000000, parallel = 4, price = { input = m.input, output = m.output },
-        params = not m.sampling and { temperature = false } or nil,
+        params = params,
     }
 end
 
@@ -137,6 +141,10 @@ gauntlet.models = {
 -- editor; the file path is appended to the command.
 -- gauntlet.editor = "vim"   -- e.g. "nvim", "code --wait"
 
+-- gauntlet.config_dir (read-only) is the absolute directory of this file, for
+-- loading files beside it; relative paths in dofile/io.open are relative to
+-- the directory gauntlet was started in.
+
 -- /team default asks how many of each role to start; these are the defaults.
 -- gauntlet.team_counts = { developer = 2, tester = 1 }
 -- How developers, testers and drivers use the scrummaster's board (also in that
@@ -198,13 +206,15 @@ gauntlet.chat = { max_turns = 4096 }
 -- `router_model` is a gauntlet.models name for those requests (default: the
 -- chat's model; a small, cheap one is enough). The rule-based pick is redone
 -- when the mode changes. Remove this block to use gauntlet.chat.system as is.
-local ok, prompts = pcall(dofile, "prompts/init.lua")   -- relative to the launch directory
+local prompt_dir = gauntlet.config_dir .. "/prompts"     -- beside this file
+local ok, prompts = pcall(dofile, prompt_dir .. "/init.lua")
 if ok then
+    prompts.dir = prompt_dir
     gauntlet.prompts = {
         router  = "dmodel",                     -- "lua" | "llm" | "hybrid" | "dmodel"
         -- router_model = "gemini-3.5-flash-lite",
         load    = prompts.load,
-        pick    = dofile("prompts/select.lua"),
+        pick    = dofile(prompt_dir .. "/select.lua"),
         default = { "agent-default" },
         catalog = prompts.catalog(),
     }

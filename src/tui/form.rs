@@ -29,8 +29,8 @@ impl App {
         let field = &mut form.spec.fields[form.sel];
         let mut typed = String::new();
         match key.code {
-            KeyCode::Char('c') if ctrl => return true,
-            KeyCode::Esc => {
+            // ctrl+c cancels like esc; it quits only from the chat.
+            KeyCode::Esc | KeyCode::Char('c') if key.code == KeyCode::Esc || ctrl => {
                 self.chat.info(format!("{} cancelled", form.spec.title));
                 return false;
             }

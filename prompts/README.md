@@ -23,6 +23,11 @@ gauntlet.chat = { system = prompts.join("agent-default", "tdd") }   -- general f
 task("grade", { system = prompts.load("judge"), prompt = ..., expect = ... })
 ```
 
+Paths in `dofile` are relative to the directory gauntlet was started in. The
+default `gauntlet.lua` loads them from beside itself instead
+(`gauntlet.config_dir .. "/prompts"`, then `prompts.dir` set to that), so
+`~/.gauntlet/prompts` works from any project.
+
 To switch prompts without editing `gauntlet.lua`, put the line in the session
 config (`/config` opens it; it runs after `gauntlet.lua` and reloads on save):
 

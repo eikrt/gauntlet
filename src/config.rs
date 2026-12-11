@@ -291,8 +291,12 @@ pub fn load(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
 pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn std::error::Error>> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
-    // API keys (`key = "VAR"`) may come from a `.env` next to the config.
-    crate::client::load_dotenv(path.parent().unwrap_or(Path::new("")))?;
+    // API keys (`key = "VAR"`) may come from a `.env` next to the config, or
+    // else from `~/.gauntlet/.env`, so a project's own config can share them.
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".gauntlet"));
+    let mut dotenv_dirs = vec![path.parent().unwrap_or(Path::new(""))];
+    dotenv_dirs.extend(home.as_deref());
+    crate::client::load_dotenv(&dotenv_dirs)?;
 
     let chunk_name = format!("@{}", path.display()); // `@` = file name in Lua tracebacks
     let source: Rc<str> = source.into();
@@ -305,6 +309,9 @@ pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn 
     gauntlet.set("runs", 1)?;
     gauntlet.set("results", "results")?;
     gauntlet.set("editor", "vim")?;
+    // The config's directory, so it can load files beside itself (prompts/).
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    gauntlet.set("config_dir", dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()).to_string_lossy().as_ref())?;
     // `gauntlet.command` and `gauntlet.exec`, for the config and modules.
     let commands: Rc<RefCell<Vec<ModuleCommand>>> = Rc::default();
     modules::install(&lua, &gauntlet, commands.clone())?;

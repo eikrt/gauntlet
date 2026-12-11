@@ -351,11 +351,15 @@ impl Chat {
         match result {
             Ok(outcome) => {
                 *content = outcome.content.clone();
+                let cut = outcome.finish == "length";
                 let calls = outcome.tool_calls.clone();
                 let message = convo::assistant_message(&outcome);
                 *slot = Some(outcome);
                 self.messages.push(message);
                 self.revision += 1;
+                if cut {
+                    self.info("the reply hit max_tokens and was cut off; raise gauntlet.chat.max_tokens if this keeps happening");
+                }
                 calls
             }
             Err(e) => {

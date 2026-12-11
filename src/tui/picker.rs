@@ -61,8 +61,8 @@ impl App {
         let Some(mut picker) = self.picker.take() else { return false };
         let count = self.picker_entries(&picker).len();
         match key.code {
-            KeyCode::Char('c') if ctrl => return true,
             KeyCode::Esc => return false,
+            KeyCode::Char('c') if ctrl => return false, // like esc; it quits only from the chat
             KeyCode::Enter => {
                 if let Some(entry) = self.picker_entries(&picker).into_iter().nth(picker.sel) {
                     self.pick_model(picker.agent, entry.model);

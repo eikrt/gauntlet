@@ -426,9 +426,10 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let count = self.agents.len();
         match key.code {
-            KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('q') => return true,
+            // ctrl+c quits only from the chat (with an empty prompt).
             KeyCode::Esc | KeyCode::Char('i') => self.view = View::Chat,
+            KeyCode::Char('c') if ctrl => self.view = View::Chat,
             KeyCode::Char('t') if ctrl => self.next_view(),
             KeyCode::Char('j') | KeyCode::Down if count > 0 => self.agent_sel = (self.agent_sel + 1).min(count - 1),
             KeyCode::Char('k') | KeyCode::Up => self.agent_sel = self.agent_sel.saturating_sub(1),

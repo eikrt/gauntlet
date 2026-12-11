@@ -16,6 +16,7 @@ mod report;
 mod results;
 mod sandbox;
 mod session;
+mod setup;
 mod stats;
 mod tui;
 mod vm;
@@ -28,7 +29,7 @@ use client::Delta;
 use convo::Conversation;
 use results::Recorder;
 
-const USAGE: &str = "usage: gauntlet [--plain | --continue] [CONFIG]  (default CONFIG: gauntlet.lua)
+const USAGE: &str = "usage: gauntlet [--plain | --continue] [CONFIG]  (default CONFIG: ./gauntlet.lua, else ~/.gauntlet/gauntlet.lua)
          --continue, -c   resume the most recent chat session in this directory
        gauntlet report [--by model|session] [--all] [--md] [PATH...]";
 
@@ -68,7 +69,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             _ => config_path = Some(PathBuf::from(arg)),
         }
     }
-    let config_path = config_path.unwrap_or_else(|| PathBuf::from("gauntlet.lua"));
+    let config_path = match config_path {
+        Some(path) => path,
+        None => setup::default_config()?,
+    };
 
     let config = config::load(&config_path)?;
 

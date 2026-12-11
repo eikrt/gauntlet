@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -664,9 +664,10 @@ impl App {
     fn tasks_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => return true,
             KeyCode::Char('q') => return true,
+            // ctrl+c quits only from the chat (with an empty prompt).
             KeyCode::Esc | KeyCode::Char('i') => self.view = View::Chat,
+            KeyCode::Char('c') if ctrl => self.view = View::Chat,
             KeyCode::Char('t') if ctrl => self.next_view(),
             KeyCode::Char('j') | KeyCode::Down => self.select(1),
             KeyCode::Char('k') | KeyCode::Up => self.select(-1),
@@ -1219,7 +1220,7 @@ impl App {
                     commands.push(format!("  {:<16} {}  (module)", c.usage, c.description));
                 }
                 self.chat.info(format!(
-                    "commands:\n{}\nkeys: enter send · alt+enter / shift+enter / ctrl+j newline · ↑↓ history · esc stop\n      tab model · shift+tab agent mode · y/a/n answer approvals · ctrl+o thinking · ctrl+t views (team, tasks, usage) · ctrl+u clear line · ctrl+w delete word · ctrl+c quit",
+                    "commands:\n{}\nkeys: enter send · alt+enter / shift+enter / ctrl+j newline · ↑↓ history · esc stop\n      tab model · shift+tab agent mode · y/a/n answer approvals · ctrl+o thinking · ctrl+t views (team, tasks, usage) · ctrl+u clear line · ctrl+w delete word · ctrl+c clear prompt, then quit",
                     commands.join("\n")
                 ));
             }
@@ -2031,6 +2032,7 @@ impl App {
         let target = &self.config.targets[self.target];
         let mut spans = vec![
             format!(" {} ", target.name).black().on_cyan().bold(),
+            format!(" {} ", short_dir(self.root_override.as_ref().map_or(&self.cwd, |o| &o.root))).blue(),
             format!(" {} ", target.server).dark_gray(),
         ];
         if self.pending > 0 {
@@ -2632,5 +2634,22 @@ mod tests {
         assert_eq!(short_count(950), "950");
         assert_eq!(short_count(12_345), "12.3k");
         assert_eq!(short_count(131_072), "131k");
+    }
+}
+
+/// A directory for the status line: `~` for $HOME, and only the last three
+/// components of a deep path.
+fn short_dir(dir: &Path) -> String {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let (prefix, rest) = match home.as_deref().and_then(|h| dir.strip_prefix(h).ok()) {
+        Some(rest) => ("~", rest),
+        None => ("", dir.strip_prefix("/").unwrap_or(dir)),
+    };
+    let parts: Vec<_> = rest.iter().map(|p| p.to_string_lossy()).collect();
+    match parts.len() {
+        0 if prefix.is_empty() => "/".into(),
+        0 => prefix.into(),
+        n if n > 3 => format!("…/{}", parts[n - 3..].join("/")),
+        _ => format!("{prefix}/{}", parts.join("/")),
     }
 }
