@@ -5,13 +5,13 @@
 --                                    1. Write the parser in src/parse.rs
 --                                    tests: Write tests for the parser   (name: step)
 --                                    review@opus-5: Review it   (name@model: step)
---   /team default [goal]           a ready-made team: designer, scrummaster (runs the
---                                    task board), developer, tester and driver (tries
+--   /team default [goal]           a ready-made team: architect, scrummaster (runs the
+--                                    task board), developer, tester and e2e (tries
 --                                    the result by hand). A form asks how many of each
 --                                    (e.g. 4 developers: developer-1 .. developer-4;
 --                                    mail to "developer" reaches all of them), then
 --                                    which model each member runs on. Without
---                                    a goal, designer asks you for one
+--                                    a goal, architect asks you for one
 --   /team                          with no team: /team default; else who's on the
 --                                    team and the latest mail
 --   /team board                    the task board (TODO, INPROGRESS, BLOCKED, DONE)
@@ -38,18 +38,18 @@
 -- The scrummaster gives each task story points (how much time it takes);
 -- the Team view shows the points done / total under the agent list, and a
 -- green check once every task is DONE.
--- How developers, testers and drivers treat it is the board mode, picked in
--- /team's form (default gauntlet.team_board or "strict"): follow (only their
+-- How developers, testers and e2e testers treat it is the board mode, picked in
+-- /team's form (default gauntlet.team_board or "follow"): follow (only their
 -- board tasks, plus small direct requests; with no task they stop instead of
 -- exploring), strict (board tasks only; other requests are sent back through
 -- the scrummaster, except the user's) or ignore (tracking only, free hand).
 --
 -- Agents follow the chat's model unless they have their own: name@model in a
--- plan, gauntlet.team_models for the default layout (e.g. { designer =
+-- plan, gauntlet.team_models for the default layout (e.g. { architect =
 -- "opus-5", developer = "sonnet-5", tester = "haiku-4.5" }), or /team model.
 -- The same form sets each member's reasoning level (default: the server's own;
 -- off, low, high), with defaults from gauntlet.team_reasoning (e.g.
--- { designer = "high", driver = "off" }).
+-- { architect = "high", e2e = "off" }).
 
 local function team_dir(app)
     return (app.data_dir or (app.cwd .. "/.gauntlet")) .. "/team"
@@ -135,7 +135,7 @@ local function find_task(b, id)
     return nil, id
 end
 
--- How the members who take board tasks (developers, testers, drivers) treat
+-- How the members who take board tasks (developers, testers, e2e testers) treat
 -- the board; chosen in /team's form (gauntlet.team_board sets the default).
 -- `member` goes into their system prompt, `scrum` into the scrummaster's.
 local BOARD_MODES = { "follow", "strict", "ignore" }
@@ -201,7 +201,7 @@ local function show_board(dir)
         columns[#columns + 1] = { title = state, items = items }
     end
     gauntlet.board(columns)
-    -- The clock runs from the team's start (the designer's prompt) until every
+    -- The clock runs from the team's start (the architect's prompt) until every
     -- story point is done; new work after that starts it again.
     local done, total = points(b)
     local complete = total > 0 and done >= total
@@ -426,7 +426,7 @@ local function group_note(me, names)
 end
 
 -- The board mode's line for a step of a layout (none for hand-written plans,
--- the designer, or a team without a scrummaster).
+-- the architect, or a team without a scrummaster).
 local function board_rule(step, names)
     local rules = step.board_mode and BOARD_RULES[step.board_mode]
     if not rules or not has(names, SCRUM) then return "" end
@@ -485,11 +485,11 @@ end
 -- jump ahead (e.g. test the wrong thing before there is anything to test).
 local LAYOUTS = {
     default = {
-        { "designer", "Work out how to reach the goal: read the relevant code, then decide the design (files to change, interfaces, behaviour, and the UI if there is one). Email it, with the goal and where the work happens (files, directories), to scrummaster, who turns it into tasks, and to developer for context. Don't write the code yourself.", min = 1, max = 1, hint = "works out the design" },
-        { "scrummaster", "Run the task board. From designer's design, add small tasks with board_add, each owned by the teammate who does it (developer builds, tester writes and runs automated tests, driver tries the result by hand) and given story points for how much time it will take (1, 2, 3, 5, 8; split anything bigger), and email each owner their task ids. You are the only one who changes the board: when a teammate emails a state change (#id → INPROGRESS, DONE or BLOCKED), apply it with board_move and confirm. When a task is DONE, tell whoever it unblocks (e.g. tester and driver once developer's work is done); when one is BLOCKED, help unblock it or ask user. When a role has several members (developer-1, developer-2, ...), give each their own tasks, split so they don't edit the same files. When every task is DONE, or something needs a human, send user the board (read_board). Don't write code.", "designer", min = 0, max = 1, hint = "runs the task board (0: no board)" },
-        { "developer", "Implement your tasks from the board, following designer's design. Report each task's state changes to scrummaster. When it builds, tell tester and driver what changed and how to run it. Fix the bugs they report and tell them when to check again.", "scrummaster", min = 0, max = 8, hint = "builds it", board = true },
-        { "tester", "Do your tasks from the board: write automated tests from designer's design, where the project keeps its tests; once developer's code is ready, run them and email developer the failures with details. Re-run them after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "automated tests", board = true },
-        { "driver", "Do your tasks from the board: once developer says it's ready, use the result the way a user would (run the program, CLI or TUI through bash; tmux works for interactive apps) and email developer anything broken or awkward, with exact steps to reproduce. Check again after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "tries it by hand", board = true },
+        { "architect", "Work out how to reach the goal: read the relevant code, then decide the design (files to change, interfaces, behaviour, and the UI if there is one). Email it, with the goal and where the work happens (files, directories), to scrummaster, who turns it into tasks, and to developer for context. Don't write the code yourself.", min = 1, max = 1, hint = "works out the design" },
+        { "scrummaster", "Run the task board. From architect's design, add small tasks with board_add, each owned by the teammate who does it (developer builds, tester writes and runs automated tests, e2e tries the result by hand) and given story points for how much time it will take (1, 2, 3, 5, 8; split anything bigger), and email each owner their task ids. You are the only one who changes the board: when a teammate emails a state change (#id → INPROGRESS, DONE or BLOCKED), apply it with board_move and confirm. When a task is DONE, tell whoever it unblocks (e.g. tester and e2e once developer's work is done); when one is BLOCKED, help unblock it or ask user. When a role has several members (developer-1, developer-2, ...), give each their own tasks, split so they don't edit the same files. When every task is DONE, or something needs a human, send user the board (read_board). Don't write code.", "architect", min = 0, max = 1, hint = "runs the task board (0: no board)" },
+        { "developer", "Implement your tasks from the board, following architect's design. Report each task's state changes to scrummaster. When it builds, tell tester and e2e what changed and how to run it. Fix the bugs they report and tell them when to check again.", "scrummaster", min = 0, max = 8, hint = "builds it", board = true },
+        { "tester", "Do your tasks from the board: write automated tests from architect's design, where the project keeps its tests; once developer's code is ready, run them and email developer the failures with details. Re-run them after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "automated tests", board = true },
+        { "e2e", "Do your end-to-end tasks from the board: once developer says it's ready, use the result the way a user would (run the program, CLI or TUI through bash; tmux works for interactive apps) and email developer anything broken or awkward, with exact steps to reproduce. Check again after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "end-to-end, by hand", board = true },
     },
 }
 
@@ -633,8 +633,8 @@ end
 -- keeps its name, more become role-1, role-2, ...; a role with none is left
 -- out, and whoever waited for it waits for what it would have waited for.
 local function expand(layout, counts)
-    -- gauntlet.team_models = { designer = "opus-5", ... } picks the roles' models,
-    -- gauntlet.team_reasoning = { designer = "high", ... } their reasoning levels.
+    -- gauntlet.team_models = { architect = "opus-5", ... } picks the roles' models,
+    -- gauntlet.team_reasoning = { architect = "high", ... } their reasoning levels.
     local models = type(gauntlet.team_models) == "table" and gauntlet.team_models or {}
     local reasoning = type(gauntlet.team_reasoning) == "table" and gauntlet.team_reasoning or {}
     local by, members = {}, {}
@@ -673,7 +673,7 @@ function start_layout(app, dir, layout, goal)
     for _, r in ipairs(layout) do
         fields[#fields + 1] = { name = r[1], value = defaults[r[1]] or 1, min = r.min or 0, max = r.max or 8, hint = r.hint }
     end
-    local mode = has(BOARD_MODES, gauntlet.team_board) and gauntlet.team_board or "strict"
+    local mode = has(BOARD_MODES, gauntlet.team_board) and gauntlet.team_board or "follow"
     fields[#fields + 1] = {
         name = "board", choices = BOARD_MODES, value = mode,
         hint = "follow: board tasks + small direct asks · strict: board only · ignore: free hand",

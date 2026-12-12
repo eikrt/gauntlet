@@ -97,6 +97,13 @@ server's default). `/reasoning off|low|high|default` switches it for this run (`
 the config's), and the status line shows it as `∴low`. Chat requests go ahead of queued task runs (after a
 run already in progress). Chat isn't written to the results files.
 
+Each reply ends with a line of its own stats (model, time, time to first token,
+tok/s, tokens generated). A prompt that took several requests (tool turns) also
+gets a total under its last entry, e.g. `Σ 4 requests · 1.2k tokens · 38.5
+tok/s · 1m 12s`: tokens generated, the speed over all generation time, and the
+time from the first request to the end of the last, tool runs and approvals
+included. It counts up (`…`) while the prompt runs.
+
 ### Usage dashboard
 
 ctrl+t cycles the views: chat → team (when agents are running) → tasks →
@@ -158,7 +165,7 @@ it sets in `gauntlet` overrides the config for this session only:
 gauntlet.chat = gauntlet.chat or {}
 gauntlet.chat.temperature = 0.2
 gauntlet.chat.system = "Answer in Finnish."
-gauntlet.team_models = { designer = "opus-5", developer = "sonnet-5" }
+gauntlet.team_models = { architect = "opus-5", developer = "sonnet-5" }
 ```
 
 A new file starts as a template listing the current values, commented out.
@@ -380,31 +387,31 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
 (working / idle); ctrl+t shows them working.
 
 - `/team default [goal]` (or a bare `/team` when no team is running) starts a
-  ready-made team for one goal: `designer` (works out the design and mails
+  ready-made team for one goal: `architect` (works out the design and mails
   it), `scrummaster` (turns the design into tasks on the board and keeps it
   current), `developer` (implements its tasks, fixes reported bugs), `tester`
-  (writes and runs automated tests) and `driver` (uses the result by hand,
+  (writes and runs automated tests) and `e2e` (uses the result by hand,
   e.g. runs the CLI or drives a TUI in tmux). Layouts live in the `LAYOUTS`
-  table in `modules/team.lua`. Without a goal, `designer` asks you for it by
-  mail; answer with `/team say designer <goal>`.
+  table in `modules/team.lua`. Without a goal, `architect` asks you for it by
+  mail; answer with `/team say architect <goal>`.
 - **How many of each:** `/team default` first shows a form with one count per
   role (↑↓ pick a role, ←→ or -/+ or digits change it, enter starts, esc
-  cancels). Up to 8 developers, testers and drivers, one designer, and zero
+  cancels). Up to 8 developers, testers and e2e testers, one architect, and zero
   or one scrummaster (zero means no board). A role with several members
   becomes `developer-1`, `developer-2`, …; mail to `developer` (or
   `/team say developer …`) reaches all of them, and the scrummaster splits
   their tasks so they don't edit the same files. With a role at zero, whoever
   waited for it waits for what it would have waited for (no scrummaster: the
-  developers start on the designer's mail). `gauntlet.team_counts = {
+  developers start on the architect's mail). `gauntlet.team_counts = {
   developer = 3 }` sets the form's defaults.
 - **Board mode:** the same form has a `board` choice for how developers,
-  testers and drivers treat the scrummaster's board (default
-  `gauntlet.team_board`, else `strict`):
-  - `follow`: work only on their own board tasks, plus small direct requests
+  testers and e2e testers treat the scrummaster's board (default
+  `gauntlet.team_board`, else `follow`):
+  - `follow` (the default): work only on their own board tasks, plus small direct requests
     (a bug report on their task), which they tell the scrummaster about. With
     no task assigned they say so and stop, instead of spending tokens
     exploring or coding "just in case".
-  - `strict` (the default): board tasks only. A teammate's request to do
+  - `strict`: board tasks only. A teammate's request to do
     something else gets a reply to take it to the scrummaster, and bug
     reports go to the scrummaster, which turns every piece of work into a
     task. Messages from you still override this.
@@ -418,7 +425,7 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   (`default`, the server's own, or off, low, high). ←/→ cycle through
   them, typing part of a name jumps to it (`son` → a Sonnet), and enter starts
   the team. Defaults come from `gauntlet.team_models` and
-  `gauntlet.team_reasoning` (per role, e.g. `{ designer = "high", driver =
+  `gauntlet.team_reasoning` (per role, e.g. `{ architect = "high", e2e =
   "off" }`). With only one model configured, the form asks only for the
   reasoning levels. The Team view shows a level next to the agent's model.
 - **Task board:** a team with a `scrummaster` step has a board of tasks in
@@ -443,7 +450,7 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
 - `/team say <name|all> <text>` emails agents from you.
 - Models: agents use the chat's model unless given their own. Write a step as
   `name@model: task` (a `gauntlet.models` name, e.g. `review@opus-5: Review
-  it`), set `gauntlet.team_models = { designer = "opus-5", scrummaster =
+  it`), set `gauntlet.team_models = { architect = "opus-5", scrummaster =
   "haiku-4.5", developer = "sonnet-5", tester = "haiku-4.5" }` in the config
   for `/team default`, or
   switch while they run: in the Team view (ctrl+t), select the agent and press

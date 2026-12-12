@@ -1086,8 +1086,8 @@ mod session_config_tests {
     fn session_config_overrides_the_config() {
         let d = dir(
             "override",
-            "gauntlet.chat = { temperature = 0.7, system = \"base\" }\ngauntlet.team_models = { designer = \"a\" }",
-            "gauntlet.chat.temperature = 0.1\ngauntlet.team_models.designer = \"b\"\ngauntlet.editor = \"code --wait\"",
+            "gauntlet.chat = { temperature = 0.7, system = \"base\" }\ngauntlet.team_models = { architect = \"a\" }",
+            "gauntlet.chat.temperature = 0.1\ngauntlet.team_models.architect = \"b\"\ngauntlet.editor = \"code --wait\"",
         );
         let base = load(&d.join("gauntlet.lua")).unwrap();
         assert_eq!((base.chat.temperature, base.editor.clone()), (0.7, vec!["vim".to_string()]));
@@ -1096,8 +1096,8 @@ mod session_config_tests {
         // Values it doesn't touch stay.
         assert_eq!(cfg.chat.system.as_deref(), Some("base"));
         assert_eq!(cfg.editor, ["code", "--wait"]);
-        let designer: String = cfg.lua.load("return gauntlet.team_models.designer").eval().unwrap();
-        assert_eq!(designer, "b");
+        let architect: String = cfg.lua.load("return gauntlet.team_models.architect").eval().unwrap();
+        assert_eq!(architect, "b");
         // A missing session config is fine.
         assert!(load_with(&d.join("gauntlet.lua"), Some(&d.join("nope.lua"))).is_ok());
     }

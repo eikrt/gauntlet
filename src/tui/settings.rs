@@ -79,7 +79,7 @@ impl App {
         let team_models = self.config.lua.load("return gauntlet.team_models and gauntlet.json.encode(gauntlet.team_models)").eval::<Option<String>>().ok().flatten();
         let team_models = match team_models.as_deref() {
             Some(json) => lua_table(json),
-            None => "{ designer = \"opus-5\", developer = \"sonnet-5\" }".into(),
+            None => "{ architect = \"opus-5\", developer = \"sonnet-5\" }".into(),
         };
         let session = self.session.as_ref().map_or(String::new(), |s| format!(" {}", s.id));
         format!(
@@ -138,7 +138,7 @@ mod tests {
 
     #[test]
     fn team_models_render_as_a_lua_table() {
-        assert_eq!(lua_table(r#"{"designer":"opus-5","tester":"haiku-4.5"}"#), r#"{ designer = "opus-5", tester = "haiku-4.5" }"#);
+        assert_eq!(lua_table(r#"{"architect":"opus-5","tester":"haiku-4.5"}"#), r#"{ architect = "opus-5", tester = "haiku-4.5" }"#);
         assert_eq!(lua_table("not json"), "{}");
     }
 }

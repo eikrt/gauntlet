@@ -650,7 +650,12 @@ impl Chat {
 
     pub fn draw_transcript(&mut self, frame: &mut Frame, area: Rect, ctx: &Ctx) {
         let mut text = Text::default();
-        for entry in &self.entries {
+        let totals = prompt_totals(&self.entries, Instant::now());
+        for (i, entry) in self.entries.iter().enumerate() {
+            if let Some((_, total)) = totals.iter().find(|(at, _)| *at == i) {
+                text.push_line("");
+                text.push_line(Line::from(total.clone().dark_gray().bold()));
+            }
             text.push_line("");
             match entry {
                 Entry::Info(info) => {
@@ -715,12 +720,88 @@ impl Chat {
             }
         }
 
+        if let Some((_, total)) = totals.iter().find(|(at, _)| *at == self.entries.len()) {
+            text.push_line("");
+            text.push_line(Line::from(total.clone().dark_gray().bold()));
+        }
+
         let paragraph = Paragraph::new(text).wrap(Wrap { trim: false }).block(Block::new().padding(ratatui::widgets::Padding::horizontal(1)));
         let lines = paragraph.line_count(area.width.saturating_sub(2));
         self.max_offset = u16::try_from(lines).unwrap_or(u16::MAX).saturating_sub(area.height);
         let offset = self.scroll.map_or(self.max_offset, |s| s.min(self.max_offset));
         self.shown_offset = offset;
         frame.render_widget(paragraph.scroll((offset, 0)), area);
+    }
+}
+
+/// Totals per prompt that took more than one request (tool turns): where to
+/// show them (the index of the entry they go before, i.e. the next prompt's,
+/// or `entries.len()` for the last prompt) and the line, e.g.
+/// `Σ 4 requests · 1.2k tokens · 38.5 tok/s · 1m 12s`. The time runs from the
+/// first request to the end of the last one (tool runs and approvals
+/// included), and keeps counting (with `…`) while the prompt is in progress.
+fn prompt_totals(entries: &[Entry], now: Instant) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let starts: Vec<usize> = entries.iter().enumerate().filter(|(_, e)| matches!(e, Entry::User(_))).map(|(i, _)| i).collect();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(entries.len());
+        let group = &entries[start..end];
+        let (mut requests, mut tokens, mut gen_secs, mut first, mut last, mut running) = (0, 0u64, 0.0, None, None, false);
+        for entry in group {
+            match entry {
+                Entry::Assistant { restored: true, .. } => {}
+                Entry::Assistant { started, outcome, error, .. } => {
+                    requests += 1;
+                    first = first.or(Some(*started));
+                    match (outcome, error) {
+                        (Some(o), _) => {
+                            last = Some(*started + o.elapsed);
+                            let completion = o.usage.as_ref().map_or(0, |u| u.completion);
+                            tokens += completion;
+                            // The server's speed when it gave one, else time after the first token.
+                            gen_secs += match o.tokens_per_sec {
+                                Some(tps) if tps > 0.0 => completion as f64 / tps,
+                                _ => (o.elapsed - o.ttft.unwrap_or_default()).as_secs_f64(),
+                            };
+                        }
+                        (None, Some(_)) => last = Some(*started),
+                        (None, None) => running = true,
+                    }
+                }
+                Entry::Tool(t) if matches!(t.status, ToolStatus::Running(_) | ToolStatus::Approval(_)) => running = true,
+                _ => {}
+            }
+        }
+        // A one-request prompt's own stats line already says it all.
+        let Some(first) = first.filter(|_| requests > 1) else { continue };
+        let running = running && end == entries.len();
+        let until = if running { now } else { last.unwrap_or(first) };
+        let mut parts = vec![format!("Σ {requests} requests"), format!("{} tokens", count(tokens))];
+        if gen_secs > 0.0 {
+            parts.push(format!("{:.1} tok/s", tokens as f64 / gen_secs));
+        }
+        parts.push(format!("{}{}", elapsed(until.saturating_duration_since(first)), if running { "…" } else { "" }));
+        out.push((end, parts.join(" · ")));
+    }
+    out
+}
+
+/// `950`, `12.3k`, `123k`.
+fn count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=99_999 => format!("{:.1}k", n as f64 / 1000.0),
+        _ => format!("{}k", n / 1000),
+    }
+}
+
+/// `8.4s`, `1m 12s`, `1h 02m`.
+fn elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, _) => format!("{:.1}s", d.as_secs_f32()),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, m, _) => format!("{h}h {m:02}m"),
     }
 }
 
@@ -859,6 +940,55 @@ fn transcript(messages: &[Value], max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_with_tool_turns_get_totals() {
+        let t0 = Instant::now();
+        let reply = |at: u64, secs: u64, tokens: u64, tps: Option<f64>| Entry::Assistant {
+            model: "m".into(),
+            started: t0 + Duration::from_secs(at),
+            first_token: None,
+            reasoning: String::new(),
+            content: String::new(),
+            tool_text: String::new(),
+            outcome: Some(Outcome {
+                elapsed: Duration::from_secs(secs),
+                ttft: Some(Duration::from_secs(1)),
+                tokens_per_sec: tps,
+                usage: Some(crate::client::Usage { prompt: 0, completion: tokens, total: tokens }),
+                ..Default::default()
+            }),
+            error: None,
+            restored: false,
+        };
+        let tool = |status| Entry::Tool(ToolEntry { title: "bash ls".into(), diff: Vec::new(), output: String::new(), status });
+        let entries = vec![
+            Entry::User("one request".into()),
+            reply(0, 2, 10, Some(5.0)),
+            Entry::User("with tools".into()),
+            reply(10, 3, 400, Some(40.0)),
+            tool(ToolStatus::Done),
+            reply(70, 5, 800, None), // 800 tokens in 5 - 1 s after the first token
+            Entry::Info("note".into()),
+        ];
+        let totals = prompt_totals(&entries, t0 + Duration::from_secs(1000));
+        // Only the second prompt (two requests); shown after its last entry.
+        // 1200 tokens over 10 + 4 s of generation; 10 s → 75 s is 1m 05s.
+        assert_eq!(totals, [(7, "Σ 2 requests · 1.2k tokens · 85.7 tok/s · 1m 05s".to_string())]);
+
+        // Still running (a tool is running): the clock counts up to now.
+        let running = vec![
+            Entry::User("one request".into()),
+            reply(0, 2, 10, Some(5.0)),
+            Entry::User("with tools".into()),
+            reply(10, 3, 400, Some(40.0)),
+            tool(ToolStatus::Done),
+            reply(20, 2, 100, Some(50.0)),
+            tool(ToolStatus::Running(t0)),
+        ];
+        let totals = prompt_totals(&running, t0 + Duration::from_secs(100));
+        assert_eq!(totals, [(7, "Σ 2 requests · 500 tokens · 41.7 tok/s · 1m 30s…".to_string())]);
+    }
 
     fn msg(role: &str, content: &str) -> Value {
         json!({ "role": role, "content": content })

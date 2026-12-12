@@ -745,30 +745,30 @@ mod tests {
         let actions = start_team(&cfg, "default Add a --version flag\nthat prints the crate version", &ctx(&dir), &[]);
         let specs: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["designer", "scrummaster", "developer", "tester", "driver"]);
-        assert!(specs[4].system.contains("Goal: Add a --version flag\nthat prints the crate version\n1. [designer]"), "{}", specs[4].system);
-        assert!(specs[4].system.contains("Your part is step 5: Do your tasks from the board"));
-        // Only designer starts; the others stay idle until a teammate's mail wakes them.
+        assert_eq!(names, ["architect", "scrummaster", "developer", "tester", "e2e"]);
+        assert!(specs[4].system.contains("Goal: Add a --version flag\nthat prints the crate version\n1. [architect]"), "{}", specs[4].system);
+        assert!(specs[4].system.contains("Your part is step 5: Do your end-to-end tasks from the board"));
+        // Only architect starts; the others stay idle until a teammate's mail wakes them.
         assert!(specs[0].prompt.starts_with("Begin your part (step 1)"));
         assert!(specs[1..].iter().all(|s| s.prompt.is_empty()));
         // scrummaster starts on the design; the others on scrummaster's task emails.
-        assert!(specs[1].system.contains("You begin when designer emails you"));
+        assert!(specs[1].system.contains("You begin when architect emails you"));
         assert!(specs[2..].iter().all(|s| s.system.contains("You begin when scrummaster emails you")));
         assert!(!specs[0].system.contains("You begin when"));
         // Everyone but the scrummaster is told to report state changes to it.
         assert!(specs[2].system.contains("only scrummaster changes it"));
         assert!(!specs[1].system.contains("only scrummaster changes it"));
-        // With no team, a bare /team starts the default layout, and designer asks for the goal.
+        // With no team, a bare /team starts the default layout, and architect asks for the goal.
         let actions = start_team(&cfg, "", &ctx(&dir), &[]);
         let specs: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
         assert_eq!(specs.len(), 5);
-        assert!(specs[0].system.contains("Goal: not given yet: designer asks \"user\" what to build"), "{}", specs[0].system);
-        assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("/team say designer <goal>")));
+        assert!(specs[0].system.contains("Goal: not given yet: architect asks \"user\" what to build"), "{}", specs[0].system);
+        assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("/team say architect <goal>")));
     }
 
     #[test]
     fn team_agents_can_have_their_own_models() {
-        let config = "gauntlet.agent = true\ngauntlet.team_models = { designer = \"opus-5\", tester = \"sonnet-5\" }";
+        let config = "gauntlet.agent = true\ngauntlet.team_models = { architect = \"opus-5\", tester = \"sonnet-5\" }";
         let dir = setup("team-models", config, &[("team.lua", include_str!("../modules/team.lua"))]);
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
         let spawned = |actions: &[Action]| -> Vec<(String, Option<String>)> {
@@ -792,11 +792,11 @@ mod tests {
         assert_eq!(
             spawned(&actions),
             [
-                ("designer".into(), Some("opus-5".into())),
+                ("architect".into(), Some("opus-5".into())),
                 ("scrummaster".into(), None),
                 ("developer".into(), None),
                 ("tester".into(), Some("sonnet-5".into())),
-                ("driver".into(), None)
+                ("e2e".into(), None)
             ]
         );
 
@@ -817,7 +817,7 @@ mod tests {
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
         let actions = start_team(&cfg, "default Add a flag", &ctx(&dir), &[]);
         let specs: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
-        let [designer, scrum, developer, ..] = specs[..] else { panic!("{actions:?}") };
+        let [architect, scrum, developer, ..] = specs[..] else { panic!("{actions:?}") };
         // The Team view gets the (empty) board as soon as the team starts.
         let titles = |b: &[BoardColumn]| b.iter().map(|c| (c.title.clone(), c.items.len())).collect::<Vec<_>>();
         let Some(Action::Board(Some(board))) = actions.iter().find(|a| matches!(a, Action::Board(_))) else { panic!("{actions:?}") };
@@ -827,7 +827,7 @@ mod tests {
         // Only the scrummaster can change the board; everyone can read it.
         assert_eq!(tools(scrum), ["send_message", "read_inbox", "read_board", "board_add", "board_move"]);
         assert_eq!(tools(developer), ["send_message", "read_inbox", "read_board"]);
-        assert_eq!(call_tool(designer, "read_board", "{}"), "the board is empty (mode: strict)");
+        assert_eq!(call_tool(architect, "read_board", "{}"), "the board is empty (mode: follow)");
 
         assert_eq!(call_tool(scrum, "board_add", r#"{"title":"Parse the flag","owner":"developer","points":3}"#), "added #1 [developer] Parse the flag (3 pts)");
         assert!(call_tool(scrum, "board_add", r#"{"title":"x","owner":"tester"}"#).starts_with("error: points must be"));
@@ -897,16 +897,16 @@ mod tests {
         let fields: Vec<_> = form.fields.iter().map(|f| (f.name.as_str(), f.value, f.min, f.max)).collect();
         assert_eq!(
             fields,
-            [("designer", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("driver", 1, 0, 8), ("board", 1, 0, 2)]
+            [("architect", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("e2e", 1, 0, 8), ("board", 0, 0, 2)] // board: follow
         );
 
-        // 4 developers, no scrummaster, no driver (and a designer count past its max is clamped).
-        let actions = start_team(&cfg, "default Add a flag", &ctx(&dir), &[("designer", 5), ("scrummaster", 0), ("developer", 4), ("tester", 1), ("driver", 0)]);
+        // 4 developers, no scrummaster, no e2e (and a architect count past its max is clamped).
+        let actions = start_team(&cfg, "default Add a flag", &ctx(&dir), &[("architect", 5), ("scrummaster", 0), ("developer", 4), ("tester", 1), ("e2e", 0)]);
         let specs: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["designer", "developer-1", "developer-2", "developer-3", "developer-4", "tester"]);
-        // Without a scrummaster, whoever waited for it waits for the designer; there's no board.
-        assert!(specs[1..].iter().all(|s| s.system.contains("You begin when designer emails you")), "{}", specs[1].system);
+        assert_eq!(names, ["architect", "developer-1", "developer-2", "developer-3", "developer-4", "tester"]);
+        // Without a scrummaster, whoever waited for it waits for the architect; there's no board.
+        assert!(specs[1..].iter().all(|s| s.system.contains("You begin when architect emails you")), "{}", specs[1].system);
         assert!(actions.contains(&Action::Board(None)));
         assert!(specs.iter().all(|s| s.tools.iter().all(|t| t.name != "read_board")));
         // One plan line per role, listing its members; groups explained.
@@ -922,7 +922,7 @@ mod tests {
         assert_eq!(call_tool(specs[0], "send_message", r#"{"to":"developer","subject":"design","body":"see DESIGN"}"#), "sent to 4 teammates");
         let woken: Vec<String> = take_actions().into_iter().filter_map(|a| if let Action::Wake(n, _) = a { Some(n) } else { None }).collect();
         assert_eq!(woken, ["developer-1", "developer-2", "developer-3", "developer-4"]);
-        assert!(call_tool(specs[3], "read_inbox", "{}").contains("designer → developer: design"));
+        assert!(call_tool(specs[3], "read_inbox", "{}").contains("architect → developer: design"));
         assert_eq!(call_tool(specs[5], "read_inbox", "{}"), "no mail yet");
         assert_eq!(call_tool(specs[1], "send_message", r#"{"to":"developer","subject":"split","body":"I take src/a"}"#), "sent to 3 teammates");
         assert!(call_tool(specs[0], "send_message", r#"{"to":"coder","subject":"s","body":"b"}"#).contains("developer-4, tester, developer"));
@@ -930,7 +930,7 @@ mod tests {
 
     #[test]
     fn team_form_picks_a_model_for_each_member() {
-        let config = "gauntlet.agent = true\ngauntlet.team_models = { designer = \"opus-5\" }\ngauntlet.team_reasoning = { tester = \"high\" }";
+        let config = "gauntlet.agent = true\ngauntlet.team_models = { architect = \"opus-5\" }\ngauntlet.team_reasoning = { tester = \"high\" }";
         let dir = setup("team-member-models", config, &[("team.lua", include_str!("../modules/team.lua"))]);
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
 
@@ -947,36 +947,36 @@ mod tests {
         assert_eq!(
             rows,
             [
-                ("designer", "opus-5".to_string()), // gauntlet.team_models
+                ("architect", "opus-5".to_string()), // gauntlet.team_models
                 ("scrummaster", "chat's model".into()),
                 ("developer-1", "chat's model".into()),
                 ("developer-2", "chat's model".into()),
                 ("developer-3", "chat's model".into()),
                 ("tester", "chat's model".into()),
-                ("driver", "chat's model".into()),
+                ("e2e", "chat's model".into()),
             ]
         );
         assert_eq!(models.fields[0].choices, ["chat's model", "local", "opus-5", "sonnet-5"]);
         // Each member's model is followed by its reasoning level (gauntlet.team_reasoning, else default).
         assert_eq!(models.fields.len(), 14);
-        assert_eq!((models.fields[1].name.as_str(), models.fields[1].label.as_str()), ("designer:reasoning", "  reasoning"));
+        assert_eq!((models.fields[1].name.as_str(), models.fields[1].label.as_str()), ("architect:reasoning", "  reasoning"));
         assert_eq!(models.fields[1].choices, ["default", "off", "low", "high"]);
         assert_eq!(models.fields[1].shown(), "default");
         assert_eq!(models.fields.iter().find(|f| f.name == "tester:reasoning").unwrap().shown(), "high");
 
         // Each member gets its own pick; "chat's model" means none of its own.
-        let picks = [("designer", "chat's model"), ("developer-1", "opus-5"), ("developer-3", "sonnet-5"), ("developer-1:reasoning", "off")];
+        let picks = [("architect", "chat's model"), ("developer-1", "opus-5"), ("developer-3", "sonnet-5"), ("developer-1:reasoning", "off")];
         let actions = start_team_with(&cfg, "default x", &ctx(&dir), &[("developer", 3)], &picks);
         let reasoning: Vec<(String, Option<String>)> =
             actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((s.name.clone(), s.reasoning.clone())) } else { None }).collect();
         let level = |n: &str| reasoning.iter().find(|(name, _)| name == n).unwrap().1.clone();
         assert_eq!(level("developer-1").as_deref(), Some("off"));
         assert_eq!(level("tester").as_deref(), Some("high"));
-        assert_eq!(level("designer"), None);
+        assert_eq!(level("architect"), None);
         let spawned: Vec<(String, Option<String>)> =
             actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((s.name.clone(), s.model.clone())) } else { None }).collect();
         let model = |n: &str| spawned.iter().find(|(name, _)| name == n).unwrap().1.clone();
-        assert_eq!(model("designer"), None);
+        assert_eq!(model("architect"), None);
         assert_eq!(model("developer-1").as_deref(), Some("opus-5"));
         assert_eq!(model("developer-2"), None);
         assert_eq!(model("developer-3").as_deref(), Some("sonnet-5"));
@@ -999,9 +999,9 @@ mod tests {
         let queued = take_actions();
         let [Action::Form(levels)] = &queued[..] else { panic!("{queued:?}") };
         assert!(levels.fields.iter().all(|f| f.name.ends_with(":reasoning")), "{:?}", levels.fields);
-        assert_eq!(levels.fields[0].label, "designer");
-        let actions = start_team_with(&plain_cfg, "default x", &one, &[], &[("driver:reasoning", "low")]);
-        assert!(actions.iter().any(|a| matches!(a, Action::Spawn(s) if s.name == "driver" && s.reasoning.as_deref() == Some("low") && s.model.is_none())), "{actions:?}");
+        assert_eq!(levels.fields[0].label, "architect");
+        let actions = start_team_with(&plain_cfg, "default x", &one, &[], &[("e2e:reasoning", "low")]);
+        assert!(actions.iter().any(|a| matches!(a, Action::Spawn(s) if s.name == "e2e" && s.reasoning.as_deref() == Some("low") && s.model.is_none())), "{actions:?}");
     }
 
     #[test]
@@ -1045,17 +1045,17 @@ mod tests {
         let board = form.fields.last().unwrap();
         assert_eq!((board.name.as_str(), board.choices.clone(), board.shown()), ("board", vec!["follow".into(), "strict".into(), "ignore".into()], "strict".into()));
 
-        // strict: members get the strict rule, the scrummaster its side of it, the designer nothing.
+        // strict: members get the strict rule, the scrummaster its side of it, the architect nothing.
         let actions = start_team(&cfg, "default x", &ctx(&dir), &[("developer", 2)]);
         let team = specs(&actions);
         let by = |n: &str| team.iter().find(|s| s.name == n).unwrap().system.clone();
-        for member in ["developer-1", "developer-2", "tester", "driver"] {
+        for member in ["developer-1", "developer-2", "tester", "e2e"] {
             assert!(by(member).contains("Board mode: strict. Work only on tasks assigned to you"), "{member}");
         }
         assert!(by("scrummaster").contains("Board mode: strict. Members do nothing but their board tasks"));
         // Strict drops the general "discuss details directly" advice, which would contradict it.
         assert!(!by("tester").contains("directly with the teammate concerned"));
-        assert!(!by("designer").contains("Board mode"));
+        assert!(!by("architect").contains("Board mode"));
         assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("· board: strict")), "{actions:?}");
         assert_eq!(call_tool(&team[0], "read_board", "{}"), "the board is empty (mode: strict)");
 

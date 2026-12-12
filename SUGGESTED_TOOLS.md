@@ -13,7 +13,7 @@ fetch over other ports (git over SSH on 22, databases) fail.
 | `bash` | the agents' `bash` tool | **required** | works |
 | `rg` (ripgrep) | agents, for searching | recommended | works |
 | `git` | agents (status, diff, log); `/wtree` | recommended | works in the project; `/wtree` also makes `.git` writable |
-| `tmux` | the team's `driver`, to drive TUIs | for `/team default` | works (the sandbox allows ptys) |
+| `tmux` | the team's `e2e`, to drive TUIs | for `/team default` | works (the sandbox allows ptys) |
 | coreutils (`mkdir`, …) | `/team` and `/wtree` modules | required by those modules | not sandboxed (run by gauntlet) |
 | `curl` | agents, for trying HTTP endpoints | optional | works (network isn't restricted) |
 | `socat` | mock model servers for testing gauntlet (see CLAUDE.md) | optional | works |
@@ -34,7 +34,7 @@ fetch over other ports (git over SSH on 22, databases) fail.
 - **git**: agents check their work with `git status` / `git diff`. The
   `/wtree` module runs `git` itself (outside the sandbox) to create a worktree
   and merge it back.
-- **tmux**: the `driver` role in `/team default` tries the result by hand, and
+- **tmux**: the `e2e` role in `/team default` tries the result by hand, and
   for interactive programs (TUIs) it's told to use tmux: start the program in a
   detached session, send keys, and read the screen with `tmux capture-pane -p`.
 - **curl**: for poking at a server the agent is building. With

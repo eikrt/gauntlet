@@ -147,14 +147,14 @@ gauntlet.models = {
 
 -- /team default asks how many of each role to start; these are the defaults.
 -- gauntlet.team_counts = { developer = 2, tester = 1 }
--- How developers, testers and drivers use the scrummaster's board (also in that
+-- How developers, testers and e2e testers use the scrummaster's board (also in that
 -- form): "follow" (board tasks + small direct requests), "strict" (board tasks
 -- only) or "ignore" (free hand; the board just tracks).
--- gauntlet.team_board = "strict"   -- the default
+-- gauntlet.team_board = "follow"   -- the default
 -- Each member's reasoning level (also in the form): "off", "low" or "high";
 -- unset leaves the server's default. Sent to llama.cpp as the chat template's
 -- enable_thinking = false (off) or reasoning_effort, to hosted APIs as reasoning_effort.
--- gauntlet.team_reasoning = { designer = "high", driver = "off" }
+-- gauntlet.team_reasoning = { architect = "high", e2e = "off" }
 
 -- The chat is a coding agent with built-in read / write / edit / bash tools,
 -- confined to the directory gauntlet is launched from. Shift+Tab cycles the mode:
