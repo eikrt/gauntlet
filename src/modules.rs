@@ -56,6 +56,8 @@ pub enum Action {
     Wake(String, String),
     /// Stop one background agent, or all (`None`).
     Stop(Option<String>),
+    /// Resume one background agent (stopped or paused), or every stopped one (`None`).
+    Resume(Option<String>),
     /// Stop and remove all background agents.
     Dismiss,
     /// Run one background agent (or all, `None`) on a model from
@@ -488,6 +490,7 @@ fn context_table(lua: &Lua, ctx: &Context, needs: &[String]) -> mlua::Result<Tab
     }
     app.set("spawn", queue(|lua, v, opts| spawn_spec(lua, text_of(v, "spawn")?, opts))?)?;
     app.set("stop", queue(|_, v, _| Ok(Action::Stop(if v.is_nil() { None } else { Some(text_of(v, "stop")?) })))?)?;
+    app.set("resume", queue(|_, v, _| Ok(Action::Resume(if v.is_nil() { None } else { Some(text_of(v, "resume")?) })))?)?;
     app.set("dismiss", queue(|_, _, _| Ok(Action::Dismiss))?)?;
     app.set(
         "form",
@@ -795,6 +798,8 @@ mod tests {
         c.agents = vec![AgentInfo { name: "tester".into(), status: "idle".into(), model: "sonnet-5".into() }];
         assert_eq!(run(&cfg, "team", "model tester opus-5", &c), [Action::Model(Some("tester".into()), Some("opus-5".into()))]);
         assert_eq!(run(&cfg, "team", "model all chat", &c), [Action::Model(None, None)]);
+        assert_eq!(run(&cfg, "team", "resume tester", &c), [Action::Resume(Some("tester".into()))]);
+        assert_eq!(run(&cfg, "team", "resume", &c), [Action::Resume(None)]);
         assert!(matches!(&run(&cfg, "team", "model all gpt-9", &c)[..], [Action::Info(m)] if m.contains("no model called gpt-9")));
         assert!(matches!(&run(&cfg, "team", "", &c)[..], [Action::Info(m)] if m.contains("tester       idle     sonnet-5")));
     }

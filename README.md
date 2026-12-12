@@ -302,6 +302,7 @@ Actions take effect, in order, when `run` returns:
 | `app.set_model(name \| nil, model \| nil)` | put one agent (nil: all) on a model (nil: the chat's again) |
 | `app.models` | the `gauntlet.models` names; `app.agents[i].model` is each agent's |
 | `app.stop(name)` / `app.dismiss()` | stop one (or, with `nil`, all) background agents / stop and remove them all |
+| `app.resume(name)` | resume one background agent (stopped, or paused at `max_turns`), or with `nil` every stopped one (like r in the Team view) |
 | `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels |
 
 Usable anywhere, including tool handlers: `gauntlet.wake(name, text)` gives a
@@ -448,8 +449,9 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   the agent's next request. An unknown model stops the team before anyone is
   spawned. `/team`, the Team view and the usage dashboard show who runs on
   what.
-- `/team stop [name]` stops one agent or all; `/team clear` stops and removes
-  them and archives the mailbox.
+- `/team stop [name]` stops one agent or all; `/team resume [name]` resumes
+  one (stopped or paused) or all stopped ones, like r in the Team view;
+  `/team clear` stops and removes them and archives the mailbox.
 
 The mailbox is a JSON-lines file in gauntlet's per-directory data folder
 (next to the saved sessions), outside the project, so the sandboxed agents

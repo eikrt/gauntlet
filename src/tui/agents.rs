@@ -213,6 +213,30 @@ impl App {
         }
     }
 
+    /// `app.resume`: one agent (stopped, or idle after max_turns), or with
+    /// `None` every stopped one (idle ones aren't nudged).
+    pub(super) fn resume_agents(&mut self, name: Option<&str>) {
+        if let Some(n) = name {
+            if self.agent_index(n).is_none() {
+                return self.chat.info(format!("no agent called {n}"));
+            }
+        }
+        let picked: Vec<usize> = (0..self.agents.len())
+            .filter(|&i| match name {
+                Some(n) => self.agents[i].name == n,
+                None => matches!(self.agents[i].state, AgentState::Stopped),
+            })
+            .collect();
+        let mut resumed = Vec::new();
+        for i in picked {
+            if matches!(self.agents[i].state, AgentState::Stopped | AgentState::Idle) {
+                resumed.push(self.agents[i].name.clone());
+                self.resume_agent(i);
+            }
+        }
+        self.chat.info(if resumed.is_empty() { "nothing to resume (still working, or none stopped)".to_string() } else { format!("resumed {}", resumed.join(", ")) });
+    }
+
     /// Restart a stopped (or paused) agent. If its history ends with an
     /// unanswered user or tool message, that turn is retried (with queued mail
     /// after tool results); otherwise its mail, or a nudge, starts a new turn.

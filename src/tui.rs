@@ -1470,6 +1470,7 @@ impl App {
             modules::Action::Spawn(spec) => self.spawn_agent(*spec),
             modules::Action::Wake(name, text) => self.wake_agent(&name, text),
             modules::Action::Stop(name) => self.stop_agents(name.as_deref()),
+            modules::Action::Resume(name) => self.resume_agents(name.as_deref()),
             modules::Action::Dismiss => self.dismiss_agents(),
             modules::Action::Model(agent, model) => self.set_agent_model(agent.as_deref(), model),
             modules::Action::Root(root, writable) => {

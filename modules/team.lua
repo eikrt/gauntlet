@@ -20,6 +20,7 @@
 --   /team model <name|all> <m>     run agents on model m (a gauntlet.models name),
 --                                    or "chat" to follow the chat's model again
 --   /team stop [name]              stop one agent or all
+--   /team resume [name]            resume one agent (stopped or paused), or all stopped ones
 --   /team clear                    stop and remove everyone, archive mailbox and board
 --
 -- Each agent gets the whole plan, its own step and two tools,
@@ -552,6 +553,9 @@ local function run(arg, app)
     elseif one_line and sub == "stop" then
         app.stop(rest ~= "" and rest or nil)
         return
+    elseif one_line and sub == "resume" then
+        app.resume(rest ~= "" and rest or nil)
+        return
     elseif one_line and sub == "clear" then
         app.dismiss()
         archive(dir)
@@ -719,6 +723,6 @@ end
 
 gauntlet.command("team", {
     usage = "/team [default [goal] | <steps>]",
-    description = "agents that work on a plan together and email each other; /team board, mail, say, model, stop, clear",
+    description = "agents that work on a plan together and email each other; /team board, mail, say, model, stop, resume, clear",
     run = run,
 })
