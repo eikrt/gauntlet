@@ -405,6 +405,7 @@ mod tests {
             tool_schemas: None,
             max_turns: 1,
             auto_compact: None,
+            reasoning: None,
         };
         let mut chat = Chat::default();
         assert_eq!(user_system(&chat, &settings).as_deref(), Some("config"));

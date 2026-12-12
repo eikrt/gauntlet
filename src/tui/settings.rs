@@ -74,6 +74,7 @@ impl App {
         let lua_str = |s: &str| format!("{s:?}"); // a Rust debug string is a valid Lua string here
         let system = chat.system.as_deref().map_or("nil".to_string(), lua_str);
         let auto_compact = chat.auto_compact.map_or("false".to_string(), |f| f.to_string());
+        let reasoning = lua_str(chat.reasoning.as_deref().unwrap_or("default"));
         let parallel = self.config.parallel.map_or("nil".to_string(), |n| n.to_string());
         let team_models = self.config.lua.load("return gauntlet.team_models and gauntlet.json.encode(gauntlet.team_models)").eval::<Option<String>>().ok().flatten();
         let team_models = match team_models.as_deref() {
@@ -94,6 +95,7 @@ impl App {
              -- gauntlet.chat.max_tokens = {max_tokens}\n\
              -- gauntlet.chat.max_turns = {max_turns}\n\
              -- gauntlet.chat.auto_compact = {auto_compact}\n\
+             -- gauntlet.chat.reasoning = {reasoning}   -- off, low, high or default (the server's)\n\
              -- gauntlet.parallel = {parallel}\n\
              -- gauntlet.team_models = {team_models}\n\
              -- gauntlet.editor = {editor}\n",

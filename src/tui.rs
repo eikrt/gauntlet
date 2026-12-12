@@ -425,6 +425,9 @@ struct App {
     /// Agent workspace (`gauntlet.agent`); `None` for a plain chat.
     workspace: Option<Workspace>,
     mode: Mode,
+    /// `/reasoning` for this run (`Some(None)`: the server's default);
+    /// `None` follows `gauntlet.chat.reasoning`.
+    reasoning: Option<Option<String>>,
     /// Approval keys allowed for the rest of the session (`a`).
     always: HashSet<String>,
     /// A module's `app.set_root` (the agent works there instead).
@@ -531,6 +534,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         saved_revision: 0,
         workspace: config.agent.as_ref().map(|a| Workspace::new(a.root.clone(), a.bash_policy())),
         mode: config.agent.as_ref().map_or(Mode::Manual, |a| a.mode),
+        reasoning: None,
         always: HashSet::new(),
         batch: None,
         compaction: None,
@@ -799,14 +803,22 @@ impl App {
     /// Queue a chat turn ahead of queued task runs (it still waits for a run
     /// in progress). Not a `hold` job: a turn may wait on approvals, and
     /// tasks shouldn't stall meanwhile.
-    fn send_chat(&mut self, request: Request) {
+    fn send_chat(&mut self, mut request: Request) {
         let target = &self.config.targets[self.target];
+        if let Some(level) = self.chat_reasoning() {
+            request.extra = Some(client::reasoning_extra(level, client::has_props(&target.server, &target.access)));
+        }
         let id = self.next_id;
         self.next_id += 1;
         let job = Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity: "chat".into(), slot: None };
         self.chat.pending = Some(id);
         self.track(id, Source::Chat, self.target);
         self.jobs.push(job, true);
+    }
+
+    /// The chat's reasoning level: `/reasoning`, else `gauntlet.chat.reasoning`.
+    fn chat_reasoning(&self) -> Option<&str> {
+        self.reasoning.as_ref().unwrap_or(&self.config.chat.reasoning).as_deref()
     }
 
     /// A chat reply or its tool calls are in progress.
@@ -1163,6 +1175,22 @@ impl App {
                 }
                 Some(_) => self.chat.info("no agent (gauntlet.agent isn't set)"),
                 None => self.chat.info("modes: manual, auto, plan"),
+            },
+            "reasoning" if arg.is_empty() => {
+                let level = self.chat_reasoning().unwrap_or("default (the server's)");
+                let from = if self.reasoning.is_some() { "/reasoning" } else { "gauntlet.chat.reasoning" };
+                self.chat.info(format!("reasoning: {level} (from {from}; /reasoning off|low|high|default|config)"));
+            }
+            "reasoning" if arg == "config" => {
+                self.reasoning = None;
+                self.chat.info(format!("reasoning → {} (gauntlet.chat.reasoning)", self.chat_reasoning().unwrap_or("default")));
+            }
+            "reasoning" => match client::reasoning_level(arg) {
+                Ok(level) => {
+                    self.reasoning = Some(level);
+                    self.chat.info(format!("reasoning → {arg} (from the next request)"));
+                }
+                Err(e) => self.chat.info(e),
             },
             "remember" if arg.is_empty() => self.chat.info("usage: /remember <note> — appends it to the project memory file"),
             "remember" => match memory::remember(&self.cwd, arg) {
@@ -2053,6 +2081,9 @@ impl App {
         }
         if let Some(profile) = self.profile_badge() {
             spans.push(format!(" {profile}").magenta());
+        }
+        if let Some(level) = self.chat_reasoning() {
+            spans.push(format!(" ∴{level}").dark_gray());
         }
         // Requests in flight on this server, when it runs several at once.
         let (running, limit) = self.jobs.load(&target.server);

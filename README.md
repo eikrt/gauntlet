@@ -89,9 +89,12 @@ next reply.
 
 Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
 picker; type to filter, enter picks), `/system
-[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/undo`, `/resume`, `/compact`, `/wtree`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
+[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
 from `gauntlet.chat = { system, max_tokens = 4096, temperature = 0.7,
-max_turns, auto_compact = 0.8, tools }` (`max_turns`: requests per prompt, 50 with the agent, 8 without). Chat requests go ahead of queued task runs (after a
+max_turns, auto_compact = 0.8, reasoning, tools }` (`max_turns`: requests per prompt, 50 with the agent, 8 without;
+`reasoning`: `"off"`, `"low"` or `"high"`, sent like an agent's `app.spawn { reasoning }`, unset leaves the
+server's default). `/reasoning off|low|high|default` switches it for this run (`/reasoning config` goes back to
+the config's), and the status line shows it as `∴low`. Chat requests go ahead of queued task runs (after a
 run already in progress). Chat isn't written to the results files.
 
 ### Usage dashboard
@@ -295,7 +298,7 @@ Actions take effect, in order, when `run` returns:
 | `app.clear()` | start a fresh conversation |
 | `app.set_root(path, { writable = {...} })` | point the agent (file tools and bash sandbox) at another directory; `nil` restores it |
 | `app.badge(text)` | a label in the status line; `nil` removes it |
-| `app.spawn(name, { prompt?, system, tools, mode, model?, max_turns })` | start a background agent (see below); `model` is a `gauntlet.models` name, otherwise it follows the chat's model; `max_turns` defaults to `gauntlet.chat.max_turns` |
+| `app.spawn(name, { prompt?, system, tools, mode, model?, reasoning?, max_turns })` | start a background agent (see below); `model` is a `gauntlet.models` name, otherwise it follows the chat's model; `reasoning` is `"off"`, `"low"` or `"high"` (unset or `"default"`: the server's own; llama.cpp gets `chat_template_kwargs.enable_thinking = false` for off, else `chat_template_kwargs.reasoning_effort`; a hosted API gets `reasoning_effort`, with off as `"none"`); `max_turns` defaults to `gauntlet.chat.max_turns` |
 | `app.set_model(name \| nil, model \| nil)` | put one agent (nil: all) on a model (nil: the chat's again) |
 | `app.models` | the `gauntlet.models` names; `app.agents[i].model` is each agent's |
 | `app.stop(name)` / `app.dismiss()` | stop one (or, with `nil`, all) background agents / stop and remove them all |
@@ -319,7 +322,8 @@ starts idle and its first `gauntlet.wake` starts it. They never ask for approval
 queue behind the chat's. When there are any, ctrl+t opens the Team view: the
 agents with their status and model, and the selected one's live transcript
 (j/k select, `/` or m picks its model, b shows or hides the board,
-pgup/pgdn scroll, x stops it, esc back).
+pgup/pgdn scroll, x stops it, r resumes a stopped or paused one with its
+queued mail or a "continue" nudge, esc back).
 
 `gauntlet.exec(argv, { cwd = dir })` runs a program and waits for it. Module
 code runs in the app itself, unsandboxed, like the config: only add modules
@@ -404,12 +408,15 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
 
   The mode shows in `/team board`. Hand-written plans and teams without a
   scrummaster don't use it.
-- **Which model for each:** after the counts, a second form lists every member
-  (`developer-1`, `developer-2`, …) with its model: "chat's model" or any of
-  `gauntlet.models`. ←/→ cycle through them, typing part of a name jumps to
-  it (`son` → a Sonnet), and enter starts the team. Defaults come from
-  `gauntlet.team_models` (per role). With only one model configured, this
-  step is skipped.
+- **Which model and reasoning for each:** after the counts, a second form
+  lists every member (`developer-1`, `developer-2`, …) with its model ("chat's
+  model" or any of `gauntlet.models`) and, below it, its reasoning level
+  (`default`, the server's own, or off, low, high). ←/→ cycle through
+  them, typing part of a name jumps to it (`son` → a Sonnet), and enter starts
+  the team. Defaults come from `gauntlet.team_models` and
+  `gauntlet.team_reasoning` (per role, e.g. `{ designer = "high", driver =
+  "off" }`). With only one model configured, the form asks only for the
+  reasoning levels. The Team view shows a level next to the agent's model.
 - **Task board:** a team with a `scrummaster` step has a board of tasks in
   TODO, INPROGRESS, BLOCKED and DONE (`board.json` next to the mailbox).
   Everyone can `read_board()`, but only the scrummaster changes it

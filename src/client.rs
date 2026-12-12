@@ -138,6 +138,36 @@ pub fn completions_url(server: &str) -> String {
 }
 
 /// Hosted APIs (https, or a key) have no llama.cpp `/props`.
+/// Reasoning levels a background agent can run at (`app.spawn { reasoning }`).
+/// No "medium": Qwen's templates only take xhigh, high, low and off (and
+/// medium is what gpt-oss and OpenAI do by default anyway).
+pub const REASONING: [&str; 3] = ["off", "low", "high"];
+
+/// A reasoning level by name: "default" is `None` (the server's own).
+pub fn reasoning_level(name: &str) -> Result<Option<String>, String> {
+    match name {
+        "default" => Ok(None),
+        _ if REASONING.contains(&name) => Ok(Some(name.to_string())),
+        _ => Err(format!("reasoning must be \"default\" or one of {}", REASONING.join(", "))),
+    }
+}
+
+/// Request fields for a reasoning level. llama.cpp (`local`) gets one chat
+/// template variable: off is `enable_thinking = false`, the others are
+/// `reasoning_effort` (Qwen's templates reject both together, unless the effort
+/// is "off"; templates without efforts just think as usual).
+/// A hosted API gets OpenAI's `reasoning_effort` (off is "none").
+pub fn reasoning_extra(level: &str, local: bool) -> serde_json::Value {
+    let off = level == "off";
+    if local && off {
+        serde_json::json!({ "chat_template_kwargs": { "enable_thinking": false } })
+    } else if local {
+        serde_json::json!({ "chat_template_kwargs": { "reasoning_effort": level } })
+    } else {
+        serde_json::json!({ "reasoning_effort": if off { "none" } else { level } })
+    }
+}
+
 pub fn has_props(server: &str, access: &Access) -> bool {
     access.key.is_none() && !server.starts_with("https://")
 }

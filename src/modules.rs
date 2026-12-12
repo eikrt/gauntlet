@@ -186,6 +186,8 @@ pub struct SpawnSpec {
     pub schemas: Vec<serde_json::Value>,
     /// A `gauntlet.models` name to run on; `None` follows the chat's model.
     pub model: Option<String>,
+    /// Its reasoning level (`client::REASONING`); `None` leaves the server's default.
+    pub reasoning: Option<String>,
     /// `Auto` (no approvals) or `Plan` (read-only).
     pub mode: Mode,
     /// Requests per prompt; `None` uses `gauntlet.chat.max_turns`.
@@ -197,8 +199,8 @@ pub struct SpawnSpec {
 
 impl PartialEq for SpawnSpec {
     fn eq(&self, other: &Self) -> bool {
-        (&self.name, &self.prompt, &self.system, &self.model, self.mode, self.max_turns)
-            == (&other.name, &other.prompt, &other.system, &other.model, other.mode, other.max_turns)
+        (&self.name, &self.prompt, &self.system, &self.model, &self.reasoning, self.mode, self.max_turns)
+            == (&other.name, &other.prompt, &other.system, &other.model, &other.reasoning, other.mode, other.max_turns)
     }
 }
 
@@ -246,7 +248,7 @@ pub fn take_actions() -> Vec<Action> {
 /// Built-in command names a module can't take.
 const RESERVED: &[&str] = &[
     "help", "?", "clear", "new", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
-    "compact", "memory", "remember", "tasks", "usage", "config", "reload", "modules", "diff", "apply", "discard", "quit", "exit", "q",
+    "compact", "memory", "remember", "tasks", "usage", "config", "reload", "reasoning", "modules", "diff", "apply", "discard", "quit", "exit", "q",
 ];
 
 /// Add `gauntlet.command`, `exec`, `wake`, `post` and `json`; commands land
@@ -505,7 +507,7 @@ fn context_table(lua: &Lua, ctx: &Context, needs: &[String]) -> mlua::Result<Tab
     Ok(app)
 }
 
-/// `app.spawn(name, { prompt?, system?, tools?, mode? ("auto" | "plan"), model?, max_turns? })`
+/// `app.spawn(name, { prompt?, system?, tools?, mode? ("auto" | "plan"), model?, reasoning?, max_turns? })`
 fn spawn_spec(lua: &Lua, name: String, opts: Option<Table>) -> mlua::Result<Action> {
     let err = |msg: &str| mlua::Error::runtime(format!("app.spawn(\"{name}\"): {msg}"));
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -524,7 +526,12 @@ fn spawn_spec(lua: &Lua, name: String, opts: Option<Table>) -> mlua::Result<Acti
     };
     let max_turns = opts.get::<Option<u32>>("max_turns")?.map(|n| n.max(1));
     let model: Option<String> = opts.get("model")?;
-    Ok(Action::Spawn(Box::new(SpawnSpec { name, prompt, system, tools, schemas, model, mode, max_turns, lua: lua.clone() })))
+    // "default" (or nil) leaves the server's own setting.
+    let reasoning = match opts.get::<Option<String>>("reasoning")? {
+        None => None,
+        Some(r) => crate::client::reasoning_level(&r).map_err(|e| err(&e))?,
+    };
+    Ok(Action::Spawn(Box::new(SpawnSpec { name, prompt, system, tools, schemas, model, reasoning, mode, max_turns, lua: lua.clone() })))
 }
 
 fn text_of(v: Value, what: &str) -> mlua::Result<String> {
@@ -644,7 +651,8 @@ mod tests {
     }
 
     /// `/team <arg>` through its forms, like pressing enter on each: set
-    /// `counts` in the first, pick `models` (member → model) in the second,
+    /// `counts` in the first, pick `models` (member → model, or
+    /// `member:reasoning` → level) in the second,
     /// and return what the last submit queued.
     fn start_team(cfg: &config::Config, arg: &str, ctx: &Context, counts: &[(&str, i64)]) -> Vec<Action> {
         start_team_with(cfg, arg, ctx, counts, &[])
@@ -660,7 +668,7 @@ mod tests {
         }
         form.submit().unwrap();
         let actions = take_actions();
-        // The models form, unless there was nothing to choose from.
+        // The models and reasoning form.
         let Some(Action::Form(form)) = actions.first() else { return actions };
         let mut form = (**form).clone();
         for (name, model) in models {
@@ -895,7 +903,7 @@ mod tests {
 
     #[test]
     fn team_form_picks_a_model_for_each_member() {
-        let config = "gauntlet.agent = true\ngauntlet.team_models = { designer = \"opus-5\" }";
+        let config = "gauntlet.agent = true\ngauntlet.team_models = { designer = \"opus-5\" }\ngauntlet.team_reasoning = { tester = \"high\" }";
         let dir = setup("team-member-models", config, &[("team.lua", include_str!("../modules/team.lua"))]);
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
 
@@ -908,7 +916,7 @@ mod tests {
         counts.submit().unwrap();
         let queued = take_actions();
         let [Action::Form(models)] = &queued[..] else { panic!("{queued:?}") };
-        let rows: Vec<_> = models.fields.iter().map(|f| (f.name.as_str(), f.shown())).collect();
+        let rows: Vec<_> = models.fields.iter().filter(|f| !f.name.ends_with(":reasoning")).map(|f| (f.name.as_str(), f.shown())).collect();
         assert_eq!(
             rows,
             [
@@ -922,10 +930,22 @@ mod tests {
             ]
         );
         assert_eq!(models.fields[0].choices, ["chat's model", "local", "opus-5", "sonnet-5"]);
+        // Each member's model is followed by its reasoning level (gauntlet.team_reasoning, else default).
+        assert_eq!(models.fields.len(), 14);
+        assert_eq!((models.fields[1].name.as_str(), models.fields[1].label.as_str()), ("designer:reasoning", "  reasoning"));
+        assert_eq!(models.fields[1].choices, ["default", "off", "low", "high"]);
+        assert_eq!(models.fields[1].shown(), "default");
+        assert_eq!(models.fields.iter().find(|f| f.name == "tester:reasoning").unwrap().shown(), "high");
 
         // Each member gets its own pick; "chat's model" means none of its own.
-        let picks = [("designer", "chat's model"), ("developer-1", "opus-5"), ("developer-3", "sonnet-5")];
+        let picks = [("designer", "chat's model"), ("developer-1", "opus-5"), ("developer-3", "sonnet-5"), ("developer-1:reasoning", "off")];
         let actions = start_team_with(&cfg, "default x", &ctx(&dir), &[("developer", 3)], &picks);
+        let reasoning: Vec<(String, Option<String>)> =
+            actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((s.name.clone(), s.reasoning.clone())) } else { None }).collect();
+        let level = |n: &str| reasoning.iter().find(|(name, _)| name == n).unwrap().1.clone();
+        assert_eq!(level("developer-1").as_deref(), Some("off"));
+        assert_eq!(level("tester").as_deref(), Some("high"));
+        assert_eq!(level("designer"), None);
         let spawned: Vec<(String, Option<String>)> =
             actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((s.name.clone(), s.model.clone())) } else { None }).collect();
         let model = |n: &str| spawned.iter().find(|(name, _)| name == n).unwrap().1.clone();
@@ -935,7 +955,7 @@ mod tests {
         assert_eq!(model("developer-3").as_deref(), Some("sonnet-5"));
         assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("developer-1 (opus-5), developer-2, developer-3 (sonnet-5)")), "{actions:?}");
 
-        // With a single model there's nothing to pick: the team starts after the counts.
+        // With a single model only the reasoning levels are asked.
         let mut one = ctx(&dir);
         one.models = vec!["local".into()];
         // (A configured model that isn't there stops the team, as it should.)
@@ -945,8 +965,41 @@ mod tests {
         let plain_cfg = config::load(&plain.join("gauntlet.lua")).unwrap();
         let mut one = ctx(&plain);
         one.models = vec!["local".into()];
-        let actions = start_team(&plain_cfg, "default x", &one, &[]);
-        assert!(actions.iter().any(|a| matches!(a, Action::Spawn(_))), "{actions:?}");
+        take_actions();
+        let actions = run(&plain_cfg, "team", "default x", &one);
+        let [Action::Form(counts)] = &actions[..] else { panic!("{actions:?}") };
+        counts.submit().unwrap();
+        let queued = take_actions();
+        let [Action::Form(levels)] = &queued[..] else { panic!("{queued:?}") };
+        assert!(levels.fields.iter().all(|f| f.name.ends_with(":reasoning")), "{:?}", levels.fields);
+        assert_eq!(levels.fields[0].label, "designer");
+        let actions = start_team_with(&plain_cfg, "default x", &one, &[], &[("driver:reasoning", "low")]);
+        assert!(actions.iter().any(|a| matches!(a, Action::Spawn(s) if s.name == "driver" && s.reasoning.as_deref() == Some("low") && s.model.is_none())), "{actions:?}");
+    }
+
+    #[test]
+    fn spawn_takes_a_reasoning_level() {
+        let lua = Lua::new();
+        let spawn = |opts: &str| {
+            let opts: Table = lua.load(opts).eval().unwrap();
+            spawn_spec(&lua, "a".into(), Some(opts))
+        };
+        let level = |opts: &str| match spawn(opts).unwrap() {
+            Action::Spawn(s) => s.reasoning,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(level("{}"), None);
+        assert_eq!(level("{ reasoning = 'default' }"), None);
+        assert_eq!(level("{ reasoning = 'high' }").as_deref(), Some("high"));
+        assert!(spawn("{ reasoning = 'max' }").unwrap_err().to_string().contains("reasoning must be"));
+
+        use crate::client::reasoning_extra;
+        // Never both on llama.cpp: Qwen's templates raise on enable_thinking=false with an effort.
+        assert_eq!(reasoning_extra("off", true), serde_json::json!({ "chat_template_kwargs": { "enable_thinking": false } }));
+        assert_eq!(reasoning_extra("high", true), serde_json::json!({ "chat_template_kwargs": { "reasoning_effort": "high" } }));
+        assert_eq!(reasoning_extra("low", false), serde_json::json!({ "reasoning_effort": "low" }));
+        assert!(spawn("{ reasoning = 'medium' }").is_err());
+        assert_eq!(reasoning_extra("off", false)["reasoning_effort"], "none");
     }
 
     #[test]

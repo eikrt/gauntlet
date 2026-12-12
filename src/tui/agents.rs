@@ -50,6 +50,8 @@ pub(super) struct BackgroundAgent {
     mode: Mode,
     /// A `gauntlet.models` name it runs on; `None` follows the chat's model.
     pub(super) model: Option<String>,
+    /// Its reasoning level (`client::REASONING`); `None`: the server's default.
+    pub(super) reasoning: Option<String>,
     /// Keeps the handlers' Lua instance alive across config reloads.
     lua: mlua::Lua,
     max_turns: u32,
@@ -150,10 +152,12 @@ impl App {
         let mut chat = Chat::default();
         let mode = if spec.mode == Mode::Plan { "plan (read-only)" } else { "auto (no approvals)" };
         let on = spec.model.as_deref().unwrap_or("the chat's model");
-        chat.info(format!("agent {} · {mode} · {on} · in {}", spec.name, workspace.root.display()));
+        let reasoning = spec.reasoning.as_deref().map(|r| format!(" · reasoning {r}")).unwrap_or_default();
+        chat.info(format!("agent {} · {mode} · {on}{reasoning} · in {}", spec.name, workspace.root.display()));
         self.agents.push(BackgroundAgent {
             name: spec.name,
             model: spec.model,
+            reasoning: spec.reasoning,
             chat,
             workspace,
             tools: spec.tools,
@@ -191,7 +195,7 @@ impl App {
             let a = &mut self.agents[i];
             match std::mem::replace(&mut a.state, AgentState::Stopped) {
                 AgentState::Thinking(id) => {
-                    a.chat.stopped();
+                    a.chat.interrupted();
                     self.cancelled.lock().unwrap().insert(id);
                 }
                 AgentState::Tools(batch) => {
@@ -206,6 +210,37 @@ impl App {
                 AgentState::Idle | AgentState::Stopped => {}
             }
             a.chat.info("stopped");
+        }
+    }
+
+    /// Restart a stopped (or paused) agent. If its history ends with an
+    /// unanswered user or tool message, that turn is retried (with queued mail
+    /// after tool results); otherwise its mail, or a nudge, starts a new turn.
+    fn resume_agent(&mut self, i: usize) {
+        let a = &mut self.agents[i];
+        if !matches!(a.state, AgentState::Stopped | AgentState::Idle) {
+            return;
+        }
+        a.state = AgentState::Idle;
+        a.chat.info("resumed");
+        let mail = (!a.inbox.is_empty()).then(|| a.inbox.drain(..).collect::<Vec<_>>().join("\n\n"));
+        match a.chat.last_role() {
+            Some("user") | Some("tool") => {
+                // After a user message the mail waits (roles must alternate).
+                match mail {
+                    Some(mail) if a.chat.last_role() == Some("tool") => a.chat.note(mail),
+                    Some(mail) => a.inbox.push(mail),
+                    None => {}
+                }
+                a.chat.turns = 0;
+                let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+                let a = &mut self.agents[i];
+                let extras = a.extras();
+                let request = a.chat.next(&model, &self.config.chat, extras);
+                let id = self.queue_agent_job(i, request);
+                self.agents[i].state = AgentState::Thinking(id);
+            }
+            _ => self.agent_send(i, mail.unwrap_or_else(|| "Continue where you left off.".into())),
         }
     }
 
@@ -228,9 +263,12 @@ impl App {
         self.agents[i].state = AgentState::Thinking(id);
     }
 
-    fn queue_agent_job(&mut self, i: usize, request: Request) -> u64 {
+    fn queue_agent_job(&mut self, i: usize, mut request: Request) -> u64 {
         let (name, index) = (self.agents[i].name.clone(), self.agent_target(&self.agents[i]));
         let target = &self.config.targets[index];
+        if let Some(level) = &self.agents[i].reasoning {
+            request.extra = Some(client::reasoning_extra(level, client::has_props(&target.server, &target.access)));
+        }
         let affinity = format!("agent:{name}");
         let id = self.next_id;
         self.next_id += 1;
@@ -448,6 +486,7 @@ impl App {
                     self.stop_agents(Some(&name));
                 }
             }
+            KeyCode::Char('r') if self.agent_sel < count => self.resume_agent(self.agent_sel),
             KeyCode::Char('b') => self.board_size = self.board_size.next(),
             // `/` (as in /model) or m: pick the selected agent's model.
             KeyCode::Char('/') | KeyCode::Char('m') => {
@@ -497,6 +536,9 @@ impl App {
                 let mut spans = vec![Span::raw(marker), Span::styled(format!("{icon} "), style), Span::raw(a.name.clone()).bold()];
                 spans.push(format!("  {}", a.status()).dark_gray());
                 spans.push(format!(" · {}", self.config.targets[self.agent_target(a)].name).dark_gray());
+                if let Some(level) = &a.reasoning {
+                    spans.push(format!(" · {level}").dark_gray());
+                }
                 if !a.inbox.is_empty() {
                     spans.push(format!(" ✉{}", a.inbox.len()).yellow());
                 }
@@ -543,7 +585,7 @@ impl App {
                 a.chat.draw_transcript(frame, inner, &ctx);
             }
         }
-        let mut keys = vec![("esc", "chat"), ("j/k", "agent"), ("/", "model"), ("pgup/pgdn", "scroll"), ("x", "stop"), ("ctrl+t", "tasks"), ("q", "quit")];
+        let mut keys = vec![("esc", "chat"), ("j/k", "agent"), ("/", "model"), ("pgup/pgdn", "scroll"), ("x", "stop"), ("r", "resume"), ("ctrl+t", "tasks"), ("q", "quit")];
         if self.board.is_some() {
             keys.insert(3, ("b", self.board_size.key_label()));
         }

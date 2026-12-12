@@ -83,8 +83,11 @@ impl App {
         let height = (fields.len() as u16 + 4).min(area.height);
         let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + area.height.saturating_sub(height) / 2, width, height };
 
+        // More fields than fit: scroll so the selected one stays visible.
+        let visible = (height as usize).saturating_sub(4).max(1);
+        let first = form.sel.saturating_sub(visible - 1);
         let mut lines = vec![Line::default()];
-        for (n, f) in fields.iter().enumerate() {
+        for (n, f) in fields.iter().enumerate().skip(first).take(visible) {
             let selected = n == form.sel;
             let marker = if selected { "▶ " } else { "  " };
             let value = format!("◀ {:^value_width$} ▶", f.shown());
@@ -97,8 +100,12 @@ impl App {
             }
             lines.push(Line::from(spans));
         }
+        let mut title = format!(" {} ", form.spec.title);
+        if visible < fields.len() {
+            title.push_str(&format!("({}/{}) ", form.sel + 1, fields.len()));
+        }
         let block = Block::bordered()
-            .title(Line::from(format!(" {} ", form.spec.title)).bold())
+            .title(Line::from(title).bold())
             .title_bottom(" ↑↓ field · ←→ change · type to search / set · enter ok · esc cancel ".dark_gray());
         frame.render_widget(Clear, popup);
         frame.render_widget(Paragraph::new(lines).block(block), popup);

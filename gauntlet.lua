@@ -151,6 +151,10 @@ gauntlet.models = {
 -- form): "follow" (board tasks + small direct requests), "strict" (board tasks
 -- only) or "ignore" (free hand; the board just tracks).
 -- gauntlet.team_board = "strict"   -- the default
+-- Each member's reasoning level (also in the form): "off", "low" or "high";
+-- unset leaves the server's default. Sent to llama.cpp as the chat template's
+-- enable_thinking = false (off) or reasoning_effort, to hosted APIs as reasoning_effort.
+-- gauntlet.team_reasoning = { designer = "high", driver = "off" }
 
 -- The chat is a coding agent with built-in read / write / edit / bash tools,
 -- confined to the directory gauntlet is launched from. Shift+Tab cycles the mode:
@@ -186,6 +190,7 @@ gauntlet.chat = { max_turns = 4096 }
 -- gauntlet.chat = {
 --     system = "You are concise.", max_tokens = 4096, temperature = 0.7, max_turns = 4096,
 --     auto_compact = 0.8,   -- summarize older messages at 80% of the context window (false: off)
+--     reasoning = "low",    -- off, low or high (unset: the server's default); /reasoning switches it
 --     tools = {
 --         { name = "get_time", description = "Current local time",
 --           handler = function() return os.date("%Y-%m-%d %H:%M") end },

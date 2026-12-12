@@ -34,6 +34,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/prompt [name|auto]", "show the chosen prompt (gauntlet.prompts), pin one (a+b joins), or go back to auto"),
     ("/tools", "list the chat's tools and the per-prompt request limit"),
     ("/mode [name]", "show or set the agent mode: manual, auto, plan"),
+    ("/reasoning [level]", "show or set the chat's reasoning: off, low, high, default (the server's), or config"),
     ("/undo", "revert the agent's last file change"),
     ("/resume [N|id]", "list saved sessions, or reopen one"),
     ("/compact [focus]", "summarize older messages to free context"),
@@ -456,6 +457,24 @@ impl Chat {
             self.messages.push(convo::tool_message(call, result));
             self.revision += 1;
         }
+    }
+
+    /// A background agent stopped mid-request: keep what streamed so far, but
+    /// unlike `stopped` never drop the turn, so the agent can be resumed.
+    pub fn interrupted(&mut self) {
+        self.pending = None;
+        let Some(Entry::Assistant { error, content, .. }) = self.current() else { return };
+        *error = Some("stopped".into());
+        let partial = content.trim().to_string();
+        if !partial.is_empty() {
+            self.messages.push(json!({ "role": "assistant", "content": partial }));
+            self.revision += 1;
+        }
+    }
+
+    /// The role of the last message, if any.
+    pub fn last_role(&self) -> Option<&str> {
+        self.messages.last().and_then(|m| m["role"].as_str())
     }
 
     /// Esc while generating: keep what streamed so far as the reply.

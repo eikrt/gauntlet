@@ -46,6 +46,9 @@
 -- Agents follow the chat's model unless they have their own: name@model in a
 -- plan, gauntlet.team_models for the default layout (e.g. { designer =
 -- "opus-5", developer = "sonnet-5", tester = "haiku-4.5" }), or /team model.
+-- The same form sets each member's reasoning level (default: the server's own;
+-- off, low, high), with defaults from gauntlet.team_reasoning (e.g.
+-- { designer = "high", driver = "off" }).
 
 local function team_dir(app)
     return (app.data_dir or (app.cwd .. "/.gauntlet")) .. "/team"
@@ -601,6 +604,7 @@ function spawn_team(app, dir, steps, goal, asks)
             tools = tools_for(s.name, names, dir),
             mode = app.mode == "plan" and "plan" or "auto",
             model = s.model,
+            reasoning = s.reasoning,
         })
     end
     local mode = steps[1] and steps[1].board_mode
@@ -618,8 +622,10 @@ end
 -- keeps its name, more become role-1, role-2, ...; a role with none is left
 -- out, and whoever waited for it waits for what it would have waited for.
 local function expand(layout, counts)
-    -- gauntlet.team_models = { designer = "opus-5", ... } picks the roles' models.
+    -- gauntlet.team_models = { designer = "opus-5", ... } picks the roles' models,
+    -- gauntlet.team_reasoning = { designer = "high", ... } their reasoning levels.
     local models = type(gauntlet.team_models) == "table" and gauntlet.team_models or {}
+    local reasoning = type(gauntlet.team_reasoning) == "table" and gauntlet.team_reasoning or {}
     local by, members = {}, {}
     for _, r in ipairs(layout) do
         local n = math.max(r.min or 0, math.min(r.max or 8, math.floor(tonumber(counts[r[1]]) or 1)))
@@ -636,7 +642,7 @@ local function expand(layout, counts)
         if #members[r[1]] > 0 then
             k = k + 1
             for _, name in ipairs(members[r[1]]) do
-                steps[#steps + 1] = { name = name, role = r[1], k = k, task = r[2], waits = waits_for(r[1]), model = models[r[1]], on_board = r.board }
+                steps[#steps + 1] = { name = name, role = r[1], k = k, task = r[2], waits = waits_for(r[1]), model = models[r[1]], reasoning = reasoning[r[1]], on_board = r.board }
             end
         end
     end
@@ -673,26 +679,38 @@ function start_layout(app, dir, layout, goal)
 end
 
 local CHAT_MODEL = "chat's model"
+local REASONING = { "default", "off", "low", "high" }
 
--- Second step: a model for each member (defaults from gauntlet.team_models),
--- then spawn. Skipped when there's only one model to choose from.
+-- Second step: a model (defaults from gauntlet.team_models; only offered with
+-- more than one model) and a reasoning level (gauntlet.team_reasoning; default
+-- leaves the server's setting) for each member, then spawn.
 function pick_models(app, dir, steps, goal, asks)
-    if #app.models < 2 or #steps == 0 then return spawn_team(app, dir, steps, goal, asks) end
+    if #steps == 0 then return spawn_team(app, dir, steps, goal, asks) end
+    local pick_model = #app.models >= 2
     local choices = { CHAT_MODEL }
     for _, m in ipairs(app.models) do choices[#choices + 1] = m end
     local hints = {}
     for _, r in ipairs(LAYOUTS.default) do hints[r[1]] = r.hint end
     local fields = {}
     for _, s in ipairs(steps) do
-        fields[#fields + 1] = { name = s.name, choices = choices, value = s.model or CHAT_MODEL, hint = hints[s.role] }
+        if pick_model then
+            fields[#fields + 1] = { name = s.name, choices = choices, value = s.model or CHAT_MODEL, hint = hints[s.role] }
+        end
+        fields[#fields + 1] = {
+            name = s.name .. ":reasoning", label = pick_model and "  reasoning" or s.name, choices = REASONING,
+            value = has(REASONING, s.reasoning) and s.reasoning or "default",
+            hint = not pick_model and hints[s.role] or nil,
+        }
     end
     app.form({
-        title = "team: which model for each?",
+        title = pick_model and "team: model and reasoning for each" or "team: reasoning for each",
         fields = fields,
-        submit = function(models)
+        submit = function(values)
             for _, s in ipairs(steps) do
-                local m = models[s.name]
-                s.model = (m ~= CHAT_MODEL) and m or nil
+                local m = values[s.name]
+                if pick_model then s.model = (m ~= CHAT_MODEL) and m or nil end
+                local r = values[s.name .. ":reasoning"]
+                s.reasoning = (r ~= "default") and r or nil
             end
             spawn_team(app, dir, steps, goal, asks)
         end,

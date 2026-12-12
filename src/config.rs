@@ -105,6 +105,8 @@ pub struct ChatSettings {
     /// Compact the conversation automatically once it fills this fraction
     /// of the context window (default 0.8; `false` turns it off).
     pub auto_compact: Option<f64>,
+    /// `gauntlet.chat.reasoning` (`client::REASONING`); `None`: the server's default.
+    pub reasoning: Option<String>,
 }
 
 /// How the chat's system prompt is chosen per prompt (`gauntlet.prompts.router`).
@@ -493,6 +495,10 @@ pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn 
             Value::Number(n) if n > 0.0 && n <= 1.0 => Some(n),
             Value::Integer(1) => Some(1.0),
             _ => return Err("gauntlet.chat.auto_compact must be false or a fraction like 0.8".into()),
+        },
+        reasoning: match lua.unpack::<Option<String>>(get("reasoning")?)? {
+            None => None,
+            Some(level) => crate::client::reasoning_level(&level).map_err(|e| format!("gauntlet.chat.reasoning: {e}"))?,
         },
         tool_schemas: (!schemas.is_empty()).then(|| schemas.into()),
         tools,
@@ -900,6 +906,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("gauntlet.lua"), format!("gauntlet.results = false\ngauntlet.modules = false\n{lua}")).unwrap();
         load(&dir.join("gauntlet.lua")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn chat_reasoning_is_validated_at_load() {
+        assert_eq!(load_str("reasoning-none", "").unwrap().chat.reasoning, None);
+        assert_eq!(load_str("reasoning-default", "gauntlet.chat = { reasoning = \"default\" }").unwrap().chat.reasoning, None);
+        assert_eq!(load_str("reasoning-low", "gauntlet.chat = { reasoning = \"low\" }").unwrap().chat.reasoning.as_deref(), Some("low"));
+        let e = load_str("reasoning-bad", "gauntlet.chat = { reasoning = \"medium\" }").err().unwrap();
+        assert!(e.contains("gauntlet.chat.reasoning: reasoning must be"), "{e}");
     }
 
     #[test]
