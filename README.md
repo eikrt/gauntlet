@@ -104,6 +104,14 @@ tok/s · 1m 12s`: tokens generated, the speed over all generation time, and the
 time from the first request to the end of the last, tool runs and approvals
 included. It counts up (`…`) while the prompt runs.
 
+Background agents (`/team`, `app.spawn`) compact too: before a request, when
+their last reply filled `auto_compact` of their model's window, they summarize
+their earlier history on their own model (shown in their transcript) and carry
+on. If the server still says the context is exceeded, the agent compacts once
+more and retries; if that fails too it stops, keeping its history, and r in the
+Team view (or `/team resume <name>`) retries. A failed request stops an agent
+the same way instead of dropping its turn.
+
 ### Usage dashboard
 
 ctrl+t cycles the views: chat → team (when agents are running) → tasks →

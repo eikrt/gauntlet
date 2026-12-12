@@ -374,6 +374,15 @@ impl Chat {
         }
     }
 
+    /// A background agent's request failed: show the error, but unlike
+    /// `finish` keep the history (its tool work), so it can be retried.
+    pub fn failed(&mut self, e: String) {
+        self.pending = None;
+        if let Some(Entry::Assistant { error, .. }) = self.current() {
+            *error = Some(e);
+        }
+    }
+
     /// A tool call is waiting for y/a/n.
     pub fn awaiting_approval(&self) -> bool {
         self.entries.iter().any(|e| matches!(e, Entry::Tool(ToolEntry { status: ToolStatus::Approval(_), .. })))

@@ -58,6 +58,9 @@ pub(super) struct BackgroundAgent {
     /// Messages that arrived while it was busy.
     inbox: Vec<String>,
     state: AgentState,
+    /// A "context exceeded" error already led to a compaction; another one
+    /// stops the agent instead of compacting in a loop.
+    compact_retry: bool,
 }
 
 enum AgentState {
@@ -66,7 +69,32 @@ enum AgentState {
     Thinking(u64),
     /// Working through a reply's tool calls.
     Tools(AgentBatch),
+    /// Summarizing its earlier history (the context is nearly or over full).
+    Compacting(AgentCompaction),
     Stopped,
+}
+
+struct AgentCompaction {
+    job: u64,
+    /// Its transcript entry.
+    entry: usize,
+    cut: usize,
+    then: AgentAfter,
+}
+
+/// What an agent does once its history is compacted.
+enum AgentAfter {
+    /// Start a turn with this message.
+    Send(String),
+    /// Send the next request of the turn in progress.
+    Continue,
+}
+
+/// A server error that says the request didn't fit the context window
+/// (llama.cpp: "Context size has been exceeded", `exceed_context_size_error`).
+fn context_exceeded(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["context size", "exceed_context", "context length", "maximum context", "context window"].iter().any(|s| e.contains(s))
 }
 
 struct AgentBatch {
@@ -82,7 +110,7 @@ impl BackgroundAgent {
     pub(super) fn status(&self) -> &'static str {
         match self.state {
             AgentState::Idle => "idle",
-            AgentState::Thinking(_) | AgentState::Tools(_) => "working",
+            AgentState::Thinking(_) | AgentState::Tools(_) | AgentState::Compacting(_) => "working",
             AgentState::Stopped => "stopped",
         }
     }
@@ -168,6 +196,7 @@ impl App {
             max_turns: spec.max_turns.unwrap_or(self.config.chat.max_turns),
             inbox: Vec::new(),
             state: AgentState::Idle,
+            compact_retry: false,
         });
         if !spec.prompt.is_empty() {
             let i = self.agents.len() - 1;
@@ -206,6 +235,12 @@ impl App {
                     let mut results = batch.results;
                     results.resize(batch.calls.len(), "(not run: the agent was stopped)".into());
                     a.chat.tool_results(&batch.calls, &results);
+                }
+                AgentState::Compacting(c) => {
+                    self.cancelled.lock().unwrap().insert(c.job);
+                    if let Some(e) = a.chat.tool_mut(c.entry) {
+                        e.status = ToolStatus::Skipped("stopped".into());
+                    }
                 }
                 AgentState::Idle | AgentState::Stopped => {}
             }
@@ -257,12 +292,8 @@ impl App {
                     None => {}
                 }
                 a.chat.turns = 0;
-                let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
-                let a = &mut self.agents[i];
-                let extras = a.extras();
-                let request = a.chat.next(&model, &self.config.chat, extras);
-                let id = self.queue_agent_job(i, request);
-                self.agents[i].state = AgentState::Thinking(id);
+                a.compact_retry = false;
+                self.agent_next(i);
             }
             _ => self.agent_send(i, mail.unwrap_or_else(|| "Continue where you left off.".into())),
         }
@@ -277,14 +308,89 @@ impl App {
         }
     }
 
-    /// Start a turn with a new user message.
+    /// Start a turn with a new user message, compacting the history first
+    /// when the last reply filled `gauntlet.chat.auto_compact` of the window.
     fn agent_send(&mut self, i: usize, text: String) {
+        if self.agent_context_full(i) && self.agent_compact(i, false, AgentAfter::Send(text.clone()), "context nearly full") {
+            return;
+        }
+        self.agent_send_now(i, text);
+    }
+
+    fn agent_send_now(&mut self, i: usize, text: String) {
         let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
         let a = &mut self.agents[i];
         let extras = a.extras();
         let request = a.chat.begin(text, &model, &self.config.chat, extras);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
+    }
+
+    /// Send the next request of the turn in progress (after tool results),
+    /// compacting first like `agent_send`.
+    fn agent_next(&mut self, i: usize) {
+        if self.agent_context_full(i) && self.agent_compact(i, true, AgentAfter::Continue, "context nearly full") {
+            return;
+        }
+        self.agent_next_now(i);
+    }
+
+    fn agent_next_now(&mut self, i: usize) {
+        let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let a = &mut self.agents[i];
+        let extras = a.extras();
+        let request = a.chat.next(&model, &self.config.chat, extras);
+        let id = self.queue_agent_job(i, request);
+        self.agents[i].state = AgentState::Thinking(id);
+    }
+
+    /// The agent's last reply filled at least `gauntlet.chat.auto_compact` of
+    /// its model's context window (both must be known), like the chat's.
+    fn agent_context_full(&self, i: usize) -> bool {
+        let a = &self.agents[i];
+        let (Some(fraction), Some(used)) = (self.config.chat.auto_compact, a.chat.context_tokens) else { return false };
+        let Some(size) = self.context_size(self.agent_target(a)) else { return false };
+        used as f64 >= fraction * size as f64
+    }
+
+    /// Summarize the agent's history before the cut (`Chat::compact_cut`) on
+    /// its own model, then do `then`. False if there's too little to cut.
+    fn agent_compact(&mut self, i: usize, mid_turn: bool, then: AgentAfter, why: &str) -> bool {
+        let Some(cut) = self.agents[i].chat.compact_cut(mid_turn) else { return false };
+        // Roughly half the window at ~4 characters per token, as for the chat.
+        let max_chars = self.context_size(self.agent_target(&self.agents[i])).map_or(200_000, |n| n as usize * 2);
+        let a = &mut self.agents[i];
+        let request = a.chat.compaction_request(cut, &self.config.chat, "", max_chars);
+        let entry = a.chat.push_tool(ToolEntry::new(format!("{why}: compacting {cut} earlier messages"), ToolStatus::Running(Instant::now())));
+        let job = self.queue_agent_job(i, request);
+        self.agents[i].state = AgentState::Compacting(AgentCompaction { job, entry, cut, then });
+        true
+    }
+
+    fn agent_compacted(&mut self, i: usize, result: Result<Outcome, String>) {
+        let a = &mut self.agents[i];
+        let AgentState::Compacting(c) = std::mem::replace(&mut a.state, AgentState::Idle) else { return };
+        let summary = match result {
+            Ok(o) if !o.content.trim().is_empty() => Ok(o.content),
+            Ok(_) => Err("the model returned an empty summary".to_string()),
+            Err(e) => Err(e),
+        };
+        let (status, output) = match summary {
+            Ok(summary) => {
+                a.chat.apply_compaction(c.cut, &summary);
+                (ToolStatus::Done, summary)
+            }
+            // The history stays as it was; the request below may still fit.
+            Err(e) => (ToolStatus::Failed, format!("compaction failed: {e}")),
+        };
+        if let Some(e) = a.chat.tool_mut(c.entry) {
+            e.status = status;
+            e.output = output;
+        }
+        match c.then {
+            AgentAfter::Send(text) => self.agent_send_now(i, text),
+            AgentAfter::Continue => self.agent_next_now(i),
+        }
     }
 
     fn queue_agent_job(&mut self, i: usize, mut request: Request) -> u64 {
@@ -308,6 +414,7 @@ impl App {
         let owner = |agents: &[BackgroundAgent], id: u64| {
             agents.iter().position(|a| match &a.state {
                 AgentState::Thinking(job) => *job == id,
+                AgentState::Compacting(c) => c.job == id,
                 AgentState::Tools(b) => b.bash.as_ref().is_some_and(|(bash, _)| *bash == id),
                 _ => false,
             })
@@ -317,9 +424,13 @@ impl App {
             Report::ServerProps(..) => return Some(report),
         };
         let Some(i) = owner(&self.agents, id) else { return Some(report) };
+        let compacting = matches!(self.agents[i].state, AgentState::Compacting(_));
         match report {
+            // A summary isn't streamed into the transcript.
+            Report::Started(_) | Report::Delta(..) if compacting => {}
             Report::Started(_) => self.agents[i].chat.started(),
             Report::Delta(_, kind, text) => self.agents[i].chat.delta(kind, &text),
+            Report::Finished(_, result) if compacting => self.agent_compacted(i, result),
             Report::Finished(_, result) => {
                 self.agent_finished(i, result);
             }
@@ -350,7 +461,25 @@ impl App {
 
     fn agent_finished(&mut self, i: usize, result: Result<Outcome, String>) {
         let a = &mut self.agents[i];
-        let calls = a.chat.finish(result);
+        let result = match result {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                // Keep the history (unlike the chat), so the turn can go on.
+                a.chat.failed(e.clone());
+                a.state = AgentState::Stopped;
+                if context_exceeded(&e) && !std::mem::replace(&mut a.compact_retry, true) {
+                    if self.agent_compact(i, true, AgentAfter::Continue, "context full") {
+                        return;
+                    }
+                }
+                let a = &mut self.agents[i];
+                let why = if context_exceeded(&e) { "the context is full even after compacting" } else { "the request failed" };
+                a.chat.info(format!("stopped: {why}; r in the Team view (or /team resume {}) retries", a.name));
+                return;
+            }
+        };
+        a.compact_retry = false;
+        let calls = a.chat.finish(Ok(result));
         if calls.is_empty() {
             a.state = AgentState::Idle;
             // Mail that came in meanwhile starts the next turn.
@@ -384,12 +513,7 @@ impl App {
                     a.chat.info(format!("paused after {} requests (max_turns); a message wakes it again", a.max_turns));
                     return;
                 }
-                let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
-                let a = &mut self.agents[i];
-                let extras = a.extras();
-                let request = a.chat.next(&model, &self.config.chat, extras);
-                let id = self.queue_agent_job(i, request);
-                self.agents[i].state = AgentState::Thinking(id);
+                self.agent_next(i);
                 return;
             }
             let call = batch.calls[n].clone();
@@ -751,7 +875,15 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{duration, progress_lines, wrap};
+    use super::{context_exceeded, duration, progress_lines, wrap};
+
+    #[test]
+    fn context_errors_are_recognized() {
+        assert!(context_exceeded(r#"server error: {"code":500,"message":"Context size has been exceeded.","type":"server_error"}"#));
+        assert!(context_exceeded(r#"HTTP 400: {"error":{"type":"exceed_context_size_error"}}"#));
+        assert!(context_exceeded("This model's maximum context length is 8192 tokens"));
+        assert!(!context_exceeded("HTTP 500: connection refused"));
+    }
     use crate::modules::Progress;
 
     #[test]
