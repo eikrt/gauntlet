@@ -201,11 +201,18 @@ local function show_board(dir)
         columns[#columns + 1] = { title = state, items = items }
     end
     gauntlet.board(columns)
-    if #b.tasks == 0 then
+    -- The clock runs from the team's start (the designer's prompt) until every
+    -- story point is done; new work after that starts it again.
+    local done, total = points(b)
+    local complete = total > 0 and done >= total
+    if b.started and complete ~= (b.finished ~= nil) then
+        b.finished = complete and os.time() or nil
+        write_board(dir, b)
+    end
+    if #b.tasks == 0 and not b.started then
         gauntlet.progress(nil)
     else
-        local done, total = points(b)
-        gauntlet.progress(done, total, "story points")
+        gauntlet.progress(done, total, "story points", { started = b.started, finished = b.finished })
     end
 end
 
@@ -612,7 +619,7 @@ function spawn_team(app, dir, steps, goal, asks)
         })
     end
     local mode = steps[1] and steps[1].board_mode
-    if mode and has(names, SCRUM) then write_board(dir, { next_id = 1, tasks = {}, mode = mode }) end
+    if mode and has(names, SCRUM) then write_board(dir, { next_id = 1, tasks = {}, mode = mode, started = os.time() }) end
     if has(names, SCRUM) then show_board(dir) else gauntlet.board(nil); gauntlet.progress(nil) end
     local who = {}
     for _, s in ipairs(steps) do who[#who + 1] = s.model and ("%s (%s)"):format(s.name, s.model) or s.name end

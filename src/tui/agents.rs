@@ -574,9 +574,11 @@ impl App {
         frame.render_widget(block, list);
         // A module's progress (/team's story points) in the list's bottom lines.
         let inner = match &self.progress {
-            Some(p) if inner.height > 2 => {
-                let [rows, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(2)]).areas(inner);
-                frame.render_widget(Paragraph::new(progress_lines(p, bar.width as usize)), bar);
+            Some(p) if inner.height > 3 => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                let lines = progress_lines(p, inner.width as usize, now);
+                let [rows, bar] = Layout::vertical([Constraint::Min(0), Constraint::Length(lines.len() as u16)]).areas(inner);
+                frame.render_widget(Paragraph::new(lines), bar);
                 rows
             }
             _ => inner,
@@ -655,17 +657,44 @@ fn draw_board(frame: &mut Frame, area: Rect, board: &[modules::BoardColumn]) {
 
 /// A progress bar's two lines: "8/13 story points · 61%" over a bar, or, once
 /// everything is done, a green "✔ all 13 story points done" over a full bar.
-fn progress_lines(p: &modules::Progress, width: usize) -> Vec<Line<'static>> {
+/// The progress lines: the elapsed time (with `started`; stopped at
+/// `finished`), then the count and the bar. `now` is in Unix seconds.
+fn progress_lines(p: &modules::Progress, width: usize, now: i64) -> Vec<Line<'static>> {
     let unit = if p.unit.is_empty() { String::new() } else { format!(" {}", p.unit) };
-    if p.total > 0 && p.done >= p.total {
-        return vec![format!("✔ all {}{unit} done", p.total).green().bold().into(), "█".repeat(width).green().into()];
+    let complete = p.total > 0 && p.done >= p.total;
+    let mut lines = Vec::new();
+    if let Some(started) = p.started {
+        let elapsed = duration(p.finished.unwrap_or(now) - started);
+        lines.push(match p.finished {
+            Some(_) if complete => format!("⏱ took {elapsed}").green().into(),
+            _ => Line::from(vec!["⏱ ".dark_gray(), elapsed.into()]),
+        });
     }
-    let filled = if p.total == 0 { 0 } else { width * p.done as usize / p.total as usize };
-    let pct = if p.total == 0 { 0 } else { p.done * 100 / p.total };
-    vec![
-        Line::from(vec![format!("{}/{}{unit}", p.done, p.total).bold(), format!(" · {pct}%").dark_gray()]),
-        Line::from(vec!["█".repeat(filled).cyan(), "░".repeat(width - filled).dark_gray()]),
-    ]
+    if complete {
+        lines.push(format!("✔ all {}{unit} done", p.total).green().bold().into());
+        lines.push("█".repeat(width).green().into());
+        return lines;
+    }
+    if p.total == 0 {
+        lines.push(format!("no{unit} yet").dark_gray().into());
+        lines.push("░".repeat(width).dark_gray().into());
+        return lines;
+    }
+    let filled = width * p.done as usize / p.total as usize;
+    let pct = p.done * 100 / p.total;
+    lines.push(Line::from(vec![format!("{}/{}{unit}", p.done, p.total).bold(), format!(" · {pct}%").dark_gray()]));
+    lines.push(Line::from(vec!["█".repeat(filled).cyan(), "░".repeat(width - filled).dark_gray()]));
+    lines
+}
+
+/// `42s`, `12m 05s`, `1h 02m`.
+fn duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, m, _) => format!("{h}h {m:02}m"),
+    }
 }
 
 /// An item's lines, word-wrapped to `width`: its first line as is, the rest
@@ -722,7 +751,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{progress_lines, wrap};
+    use super::{duration, progress_lines, wrap};
     use crate::modules::Progress;
 
     #[test]
@@ -735,13 +764,26 @@ mod tests {
     #[test]
     fn progress_shows_points_and_completion() {
         let text = |done, total| {
-            progress_lines(&Progress { done, total, unit: "story points".into() }, 10)
+            progress_lines(&Progress { done, total, unit: "story points".into(), started: None, finished: None }, 10, 0)
                 .iter()
                 .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
                 .collect::<Vec<_>>()
         };
         assert_eq!(text(4, 8), ["4/8 story points · 50%", "█████░░░░░"]);
-        assert_eq!(text(0, 0), ["0/0 story points · 0%", "░░░░░░░░░░"]);
+        assert_eq!(text(0, 0), ["no story points yet", "░░░░░░░░░░"]);
         assert_eq!(text(8, 8), ["✔ all 8 story points done", "██████████"]);
+    }
+
+    #[test]
+    fn progress_shows_the_elapsed_time_above_the_points() {
+        let text = |done, finished| {
+            let p = Progress { done, total: 8, unit: "story points".into(), started: Some(1000), finished };
+            progress_lines(&p, 4, 1000 + 754).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>()
+        };
+        // Running: counts up to now.
+        assert_eq!(text(4, None), ["⏱ 12m 34s", "4/8 story points · 50%", "██░░"]);
+        // Complete: frozen at the finish.
+        assert_eq!(text(8, Some(1000 + 3725)), ["⏱ took 1h 02m", "✔ all 8 story points done", "████"]);
+        assert_eq!((duration(42), duration(60), duration(-5)), ("42s".into(), "1m 00s".into(), "0s".into()));
     }
 }

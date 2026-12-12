@@ -310,8 +310,11 @@ background agent a message (it starts working if idle, otherwise it gets it
 at its next turn), `gauntlet.post(text)` shows a line in the chat,
 `gauntlet.board({ { title, items = { "line\nmore lines" } }, ... })` shows a
 board of columns at the top of the Team view (`nil` hides it),
-`gauntlet.progress(done, total, unit?)` shows a progress bar under the Team
-view's agent list (a green check once `done` reaches `total`; `nil` hides it), and
+`gauntlet.progress(done, total, unit?, { started?, finished? }?)` shows a
+progress bar under the Team view's agent list (a green check once `done`
+reaches `total`; `nil` hides it), with the elapsed time above it when
+`started` (an `os.time()`) is given, frozen at `finished` (/team's clock runs
+from the team's start until every story point is done), and
 `gauntlet.json.encode/decode` convert between Lua values and JSON.
 
 **Background agents** (`app.spawn`) each have their own conversation, the

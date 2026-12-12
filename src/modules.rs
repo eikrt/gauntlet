@@ -173,6 +173,10 @@ pub struct Progress {
     pub done: u32,
     pub total: u32,
     pub unit: String,
+    /// When the work started and (once complete) finished, in Unix seconds
+    /// (`os.time()`): shown as the elapsed time above the bar.
+    pub started: Option<i64>,
+    pub finished: Option<i64>,
 }
 
 /// A background agent to start (`app.spawn`).
@@ -336,14 +340,17 @@ pub fn install(lua: &Lua, gauntlet: &Table, commands: Rc<RefCell<Vec<ModuleComma
             Ok(())
         })?,
     )?;
-    // gauntlet.progress(done, total, unit?) or gauntlet.progress(nil).
+    // gauntlet.progress(done, total, unit?, { started?, finished? }?) or gauntlet.progress(nil).
     gauntlet.set(
         "progress",
-        lua.create_function(|_, (done, total, unit): (Option<u32>, Option<u32>, Option<String>)| {
+        lua.create_function(|_, (done, total, unit, times): (Option<u32>, Option<u32>, Option<String>, Option<Table>)| {
+            let time = |key: &str| times.as_ref().map_or(Ok(None), |t| t.get::<Option<i64>>(key));
             let progress = match (done, total) {
-                (Some(done), Some(total)) => Some(Progress { done: done.min(total), total, unit: unit.unwrap_or_default() }),
+                (Some(done), Some(total)) => {
+                    Some(Progress { done: done.min(total), total, unit: unit.unwrap_or_default(), started: time("started")?, finished: time("finished")? })
+                }
                 (None, _) => None,
-                _ => return Err(mlua::Error::runtime("progress(done, total, unit?) or progress(nil)")),
+                _ => return Err(mlua::Error::runtime("progress(done, total, unit?, times?) or progress(nil)")),
             };
             push(Action::Progress(progress));
             Ok(())
@@ -834,9 +841,24 @@ mod tests {
         let Some(Action::Board(Some(board))) = shown.iter().rev().find(|a| matches!(a, Action::Board(_))) else { panic!("{shown:?}") };
         assert_eq!(titles(board), [("TODO".into(), 0), ("INPROGRESS".into(), 0), ("BLOCKED".into(), 1), ("DONE".into(), 1)]);
         assert_eq!(board[2].items, ["#2 Test it\ntester · 2 pts — waiting for #1"]);
-        // ... and the story points done so far as the progress bar (none while the board was empty).
-        assert_eq!(shown.last(), Some(&Action::Progress(Some(Progress { done: 5, total: 7, unit: "story points".into() }))));
+        // ... and the story points done so far as the progress bar, timed from the team's start.
+        let Some(Action::Progress(Some(p))) = shown.last() else { panic!("{shown:?}") };
+        assert_eq!((p.done, p.total, p.unit.as_str(), p.finished), (5, 7, "story points", None));
+        let started = p.started.expect("the team's start time");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!((started - now).abs() < 60, "{started}");
         assert_eq!(shown.iter().filter(|a| matches!(a, Action::Board(_))).count(), 5);
+        // The timer shows from the start, before there are any tasks.
+        assert!(actions.iter().any(|a| matches!(a, Action::Progress(Some(p)) if p.total == 0 && p.started == Some(started))), "{actions:?}");
+        // All points done stops the clock; new work starts it again.
+        call_tool(scrum, "board_move", r#"{"id":2,"state":"DONE"}"#);
+        let done = take_actions();
+        let Some(Action::Progress(Some(p))) = done.last() else { panic!("{done:?}") };
+        assert_eq!((p.done, p.total, p.started), (7, 7, Some(started)));
+        assert!(p.finished.is_some_and(|f| f >= started));
+        call_tool(scrum, "board_move", r#"{"id":2,"state":"BLOCKED","note":"waiting for #1"}"#);
+        let reopened = take_actions();
+        assert!(matches!(reopened.last(), Some(Action::Progress(Some(p))) if p.finished.is_none() && p.started == Some(started)), "{reopened:?}");
 
         // Bad input comes back as an error, not a change.
         assert!(call_tool(scrum, "board_move", r#"{"id":9,"state":"DONE"}"#).starts_with("error: unknown task #9"));
