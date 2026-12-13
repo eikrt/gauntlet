@@ -85,6 +85,8 @@ pub struct ToolEntry {
 pub enum ToolStatus {
     /// Waiting for y/a/n; the string names what `a` would always allow.
     Approval(Option<String>),
+    /// `ask_user`: waiting for the user's answers in the dialog.
+    Asking,
     Running(Instant),
     Done,
     Failed,
@@ -803,7 +805,7 @@ fn prompt_totals(entries: &[Entry], now: Instant) -> Vec<(usize, String)> {
                         (None, None) => running = true,
                     }
                 }
-                Entry::Tool(t) if matches!(t.status, ToolStatus::Running(_) | ToolStatus::Approval(_)) => running = true,
+                Entry::Tool(t) if matches!(t.status, ToolStatus::Running(_) | ToolStatus::Approval(_) | ToolStatus::Asking) => running = true,
                 _ => {}
             }
         }
@@ -862,7 +864,7 @@ fn push_markdown(text: &mut Text, content: &str) {
 /// (the tail while bash runs), and the approval prompt while waiting.
 fn push_tool(text: &mut Text, tool: &ToolEntry, spinner: char) {
     let (icon, style) = match &tool.status {
-        ToolStatus::Approval(_) => ("?".to_string(), Style::new().yellow().bold()),
+        ToolStatus::Approval(_) | ToolStatus::Asking => ("?".to_string(), Style::new().yellow().bold()),
         ToolStatus::Running(_) => (spinner.to_string(), Style::new().yellow()),
         ToolStatus::Done => ("✓".to_string(), Style::new().green()),
         ToolStatus::Failed => ("✗".to_string(), Style::new().red()),
@@ -913,6 +915,7 @@ fn push_tool(text: &mut Text, tool: &ToolEntry, spinner: char) {
             prompt.extend(["n".bold(), " deny  ".into(), "esc".bold(), " stop".into()]);
             text.push_line(Line::from(prompt));
         }
+        ToolStatus::Asking => text.push_line(Line::from("  waiting for your answer below".yellow())),
         ToolStatus::Denied => text.push_line(Line::from("  ⎿ denied".dark_gray().italic())),
         ToolStatus::Skipped(why) => text.push_line(Line::from(format!("  ⎿ {why}").dark_gray().italic())),
         _ => {}

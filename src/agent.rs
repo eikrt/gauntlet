@@ -221,7 +221,68 @@ impl AgentSettings {
     }
 }
 
-pub const TOOLS: &[&str] = &["read", "write", "edit", "bash"];
+pub const TOOLS: &[&str] = &["read", "write", "edit", "bash", ASK];
+
+/// The multiple-choice question tool (`Prepared::Ask`): the user answers in
+/// a dialog. Offered in every mode, but only to the main chat (nobody is
+/// there to answer a background agent).
+pub const ASK: &str = "ask_user";
+const MAX_QUESTIONS: usize = 4;
+const MAX_OPTIONS: usize = 4;
+const MAX_HEADER: usize = 12;
+
+/// One `ask_user` question.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Question {
+    pub question: String,
+    pub header: String,
+    /// (label, description)
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
+}
+
+/// Validate `ask_user`'s arguments, with errors the model can act on.
+pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
+    let list = args.get("questions").and_then(Value::as_array).ok_or("missing `questions` (an array)")?;
+    if list.is_empty() || list.len() > MAX_QUESTIONS {
+        return Err(format!("ask 1 to {MAX_QUESTIONS} questions, not {}", list.len()));
+    }
+    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
+    let mut out = Vec::new();
+    for (n, q) in list.iter().enumerate() {
+        let question = text(q, "question");
+        if question.is_empty() {
+            return Err(format!("question {} has no `question` text", n + 1));
+        }
+        let mut header = text(q, "header");
+        if header.is_empty() {
+            header = format!("Q{}", n + 1);
+        }
+        // Too long a tag is a nit, not worth a retry: shorten it.
+        if header.chars().count() > MAX_HEADER {
+            header = header.chars().take(MAX_HEADER - 1).collect::<String>() + "…";
+        }
+        let options = q.get("options").and_then(Value::as_array).ok_or(format!("question {} has no `options` array", n + 1))?;
+        if options.len() < 2 || options.len() > MAX_OPTIONS {
+            return Err(format!("question {} needs 2 to {MAX_OPTIONS} options, not {} (\"Other\" is added for you)", n + 1, options.len()));
+        }
+        let mut parsed = Vec::new();
+        for o in options {
+            // Some models send plain strings: accept them.
+            let (label, description) = match o.as_str() {
+                Some(s) => (s.trim().to_string(), String::new()),
+                None => (text(o, "label"), text(o, "description")),
+            };
+            if label.is_empty() {
+                return Err(format!("question {} has an option without a `label`", n + 1));
+            }
+            parsed.push((label, description));
+        }
+        let multi = q.get("multi_select").or_else(|| q.get("multiSelect")).and_then(Value::as_bool).unwrap_or(false);
+        out.push(Question { question, header, options: parsed, multi });
+    }
+    Ok(out)
+}
 
 /// OpenAI tool schemas for the built-ins available in `mode`.
 pub fn schemas(mode: Mode) -> Vec<Value> {
@@ -246,6 +307,47 @@ pub fn schemas(mode: Mode) -> Vec<Value> {
             "required": ["path"]
         }),
     )];
+    tools.push(function(
+        ASK,
+        "Ask the user 1-4 multiple-choice questions and wait for the answers. Use it when a decision is genuinely \
+         the user's (which of several approaches, scope, preferences) instead of asking in prose; don't use it for \
+         things you can find out yourself, and never to ask whether a plan is OK. Each question has 2-4 options; \
+         the user can always pick \"Other\" and type an answer, so don't add one. Put a recommended option first \
+         and end its label with \"(Recommended)\".",
+        json!({
+            "type": "object",
+            "properties": {
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_QUESTIONS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": { "type": "string", "description": "The full question, ending with a question mark" },
+                            "header": { "type": "string", "description": "A very short tag for it (at most 12 characters), e.g. \"Library\"" },
+                            "options": {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": MAX_OPTIONS,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "label": { "type": "string", "description": "1-5 words" },
+                                        "description": { "type": "string", "description": "What choosing it means" }
+                                    },
+                                    "required": ["label"]
+                                }
+                            },
+                            "multi_select": { "type": "boolean", "description": "Let the user pick several options" }
+                        },
+                        "required": ["question", "header", "options"]
+                    }
+                }
+            },
+            "required": ["questions"]
+        }),
+    ));
     if mode == Mode::Plan {
         return tools;
     }
@@ -320,16 +422,21 @@ pub fn environment() -> String {
 
 /// System prompt for the agent (the project memory and the user's
 /// `gauntlet.chat.system` / `/system` text are appended by the caller).
-pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy) -> String {
+pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy, ask: bool) -> String {
     let mut prompt = format!(
         "You are a coding agent in the terminal app gauntlet, working in {} (the working directory; file tools can't reach outside it). {}\n\
          Tools: read (files with line numbers, or directory listings), edit (exact snippet replacement), \
-         write (create or replace a file), bash (one-off shell commands in the working directory).\n\
+         write (create or replace a file), bash (one-off shell commands in the working directory){}.\n\
          Paths are relative to the working directory. Read a file before editing or overwriting it, unless its full \
          contents are already in this prompt; prefer small edits, check your work (build, tests) when it makes sense, \
          and keep replies short.",
         root.display(),
-        environment()
+        environment(),
+        if ask {
+            ", ask_user (multiple-choice questions; when the user has to choose between options, call it instead of asking in prose)"
+        } else {
+            ""
+        }
     );
     if mode != Mode::Plan && has_rg() {
         prompt.push_str(
@@ -404,8 +511,13 @@ pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy) -> String {
     }
     match mode {
         Mode::Plan => prompt.push_str(
-            "\n\nPLAN MODE: you must not change anything; only `read` is available. Investigate as needed, \
-             then reply with a concise, numbered plan. The user will switch modes to let you carry it out.",
+            if ask {
+                "\n\nPLAN MODE: you must not change anything; only `read` and `ask_user` are available. Investigate as needed, \
+                 ask about choices that are the user's to make, then reply with a concise, numbered plan. The user will switch modes to let you carry it out."
+            } else {
+                "\n\nPLAN MODE: you must not change anything; only `read` is available. Investigate as needed, \
+                 then reply with a concise, numbered plan. The user will switch modes to let you carry it out."
+            },
         ),
         Mode::Manual => prompt.push_str("\n\nThe user approves each edit, write and command; a denied call means: do something else or ask."),
         Mode::Auto => {}
@@ -467,6 +579,8 @@ pub enum Prepared {
     Done { summary: String, result: String, ok: bool },
     Change(Change),
     Bash { command: String, timeout: Duration },
+    /// `ask_user`: questions for the user to answer in a dialog.
+    Ask(Vec<Question>),
 }
 
 impl Prepared {
@@ -543,11 +657,15 @@ impl Workspace {
         };
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         let path = s("path").unwrap_or("");
-        if mode == Mode::Plan && name != "read" {
-            return Some(Prepared::error(format!("{name} {path}"), "plan mode is read-only; only `read` is available. Reply with your plan."));
+        if mode == Mode::Plan && name != "read" && name != ASK {
+            return Some(Prepared::error(format!("{name} {path}"), "plan mode is read-only; only `read` and `ask_user` are available. Reply with your plan."));
         }
         Some(match name {
             "read" => self.read(path, &args),
+            ASK => match parse_questions(&args) {
+                Ok(questions) => Prepared::Ask(questions),
+                Err(e) => Prepared::error(format!("{ASK} (bad arguments)"), e),
+            },
             "bash" => match s("command").map(str::trim).filter(|c| !c.is_empty()) {
                 None => Prepared::error("bash".into(), "missing `command`"),
                 Some(command) if matches!(self.bash, BashPolicy::Unavailable(_)) => {
@@ -1084,7 +1202,7 @@ mod tests {
         match p {
             Prepared::Change(c) => c,
             Prepared::Done { result, .. } => panic!("expected Change, got {result}"),
-            Prepared::Bash { .. } => panic!("expected Change, got Bash"),
+            _ => panic!("expected Change"),
         }
     }
 
@@ -1190,9 +1308,36 @@ mod tests {
     #[test]
     fn plan_mode_only_reads() {
         let mut w = workspace(&[("f.txt", "x")]);
-        assert_eq!(schemas(Mode::Plan).len(), 1);
+        let names = |mode| schemas(mode).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(Mode::Plan), ["read", ASK]);
+        assert!(names(Mode::Auto).iter().any(|n| n == ASK));
+        let ask = json!({ "questions": [{ "question": "Which?", "header": "Pick", "options": [{ "label": "a" }, { "label": "b" }] }] });
+        assert!(matches!(run(&mut w, ASK, ask, Mode::Plan), Prepared::Ask(_)));
         let (result, ok) = done(run(&mut w, "bash", json!({ "command": "ls" }), Mode::Plan));
         assert!(!ok && result.contains("plan mode"), "{result}");
+    }
+
+    #[test]
+    fn ask_user_arguments_are_checked() {
+        let q = |options: Value| json!({ "question": "Which one?", "header": "A rather long header", "options": options });
+        let two = json!([{ "label": "game", "description": "ratatui" }, "todo app"]);
+        let parsed = parse_questions(&json!({ "questions": [q(two.clone())] })).unwrap();
+        assert_eq!(parsed[0].header, "A rather lo…");
+        assert_eq!(parsed[0].options, [("game".to_string(), "ratatui".to_string()), ("todo app".to_string(), String::new())]);
+        assert!(!parsed[0].multi);
+        let multi = json!({ "questions": [{ "question": "Q?", "header": "h", "options": two, "multi_select": true }] });
+        assert!(parse_questions(&multi).unwrap()[0].multi);
+        for (bad, why) in [
+            (json!({}), "missing"),
+            (json!({ "questions": [] }), "1 to 4"),
+            (json!({ "questions": [q(two.clone()), q(two.clone()), q(two.clone()), q(two.clone()), q(two.clone())] }), "1 to 4"),
+            (json!({ "questions": [q(json!(["only"]))] }), "2 to 4"),
+            (json!({ "questions": [q(json!([{ "label": "" }, "b"]))] }), "label"),
+            (json!({ "questions": [{ "header": "h", "options": two }] }), "question"),
+        ] {
+            let e = parse_questions(&bad).unwrap_err();
+            assert!(e.contains(why), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -1227,7 +1372,7 @@ mod tests {
             hardening: Hardening::default(),
             isolation: None,
         };
-        let prompt = system_prompt(Mode::Manual, &root, &policy);
+        let prompt = system_prompt(Mode::Manual, &root, &policy, true);
         assert!(prompt.contains("write only in the working directory, /tmp and $TMPDIR, plus /home/me/.cargo."), "{prompt}");
         assert!(!prompt.contains(&format!("{},", tmp.display())), "temp dir path leaked: {prompt}");
         assert!(prompt.contains("Today is ") && prompt.contains(std::env::consts::ARCH));
@@ -1244,7 +1389,7 @@ mod tests {
                     let dev = PathBuf::from(dev).canonicalize().unwrap();
                     assert!(writable.contains(&dev), "{dev:?} missing from {writable:?}");
                 }
-                let prompt = system_prompt(Mode::Manual, &root, &settings.bash_policy());
+                let prompt = system_prompt(Mode::Manual, &root, &settings.bash_policy(), true);
                 assert!(!prompt.contains("/dev/"), "{prompt}");
             }
             // A kernel without Landlock: nothing to check.
@@ -1256,8 +1401,8 @@ mod tests {
     #[test]
     fn agents_are_told_to_search_with_rg_when_it_exists() {
         let root = PathBuf::from("/work");
-        let manual = system_prompt(Mode::Manual, &root, &BashPolicy::Unconfined);
-        let plan = system_prompt(Mode::Plan, &root, &BashPolicy::Unconfined);
+        let manual = system_prompt(Mode::Manual, &root, &BashPolicy::Unconfined, true);
+        let plan = system_prompt(Mode::Plan, &root, &BashPolicy::Unconfined, true);
         let bash = schemas(Mode::Auto).into_iter().find(|s| s["function"]["name"] == "bash").unwrap();
         let description = bash["function"]["description"].as_str().unwrap().to_string();
         // Plan mode has no bash, so no search advice there.

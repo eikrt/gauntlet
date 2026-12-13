@@ -126,14 +126,15 @@ impl BackgroundAgent {
 
     /// `adaptation`: the prompts `gauntlet.prompts.adapt` adds for its model.
     fn extras(&self, adaptation: Option<String>) -> chat::Extras {
-        let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash);
+        let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash, false);
         if !self.system.is_empty() {
             system = format!("{system}\n\n{}", self.system);
         }
         if let Some(text) = adaptation {
             system = format!("{system}\n\n{text}");
         }
-        let mut tools = agent::schemas(self.mode);
+        // Nobody is there to answer a background agent's questions.
+        let mut tools: Vec<Value> = agent::schemas(self.mode).into_iter().filter(|s| s["function"]["name"] != agent::ASK).collect();
         tools.extend(self.schemas.iter().cloned());
         chat::Extras { system: Some(system), tools: Some(Value::Array(tools)) }
     }
@@ -701,6 +702,12 @@ impl App {
                     }
                     a.chat.push_tool(e);
                     result
+                }
+                Some(Prepared::Ask(_)) => {
+                    let mut e = ToolEntry::new(format!("{} (refused)", agent::ASK), ToolStatus::Failed);
+                    e.output = "no user is watching background agents".into();
+                    a.chat.push_tool(e);
+                    "error: no user is available to answer questions here; decide yourself (say what you assumed) or message your team.".to_string()
                 }
                 Some(Prepared::Change(change)) => {
                     let verb = if change.old.is_none() { "create" } else { change.tool };

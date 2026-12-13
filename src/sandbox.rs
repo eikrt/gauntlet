@@ -18,17 +18,23 @@
 //!
 //! Before that, the parent removes secret-looking variables (API keys,
 //! tokens, the SSH agent socket, …) from the command's environment.
+//!
+//! Landlock and seccomp are Linux-only: elsewhere `kernel_abi` is `None`, so
+//! `BashPolicy::landlock` is `Unavailable` and the helper refuses to run.
 
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
 use landlock::{
     make_bitflags, path_beneath_rules, Access, AccessFs, AccessNet, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
     RulesetStatus, Scope, ABI,
 };
 use crate::isolate;
+#[cfg(target_os = "linux")]
 use seccompiler::{BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter, SeccompRule};
 
 /// First argument that turns gauntlet into the sandbox helper.
@@ -36,6 +42,7 @@ pub const HELPER: &str = "__sandbox";
 
 /// Landlock ABI the filesystem rules are written for; older kernels get the
 /// subset they support (writes are restricted from ABI 1 on).
+#[cfg(target_os = "linux")]
 const TARGET_ABI: ABI = ABI::V5;
 
 /// Landlock ABI that added network rules (Linux 6.7).
@@ -43,10 +50,17 @@ const NET_ABI: u32 = 4;
 
 /// The running kernel's Landlock ABI version, or `None` if Landlock isn't
 /// built in or not enabled at boot.
+#[cfg(target_os = "linux")]
 pub fn kernel_abi() -> Option<u32> {
     // landlock_create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION)
     let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
     (version > 0).then_some(version as u32)
+}
+
+/// Landlock is Linux-only.
+#[cfg(not(target_os = "linux"))]
+pub fn kernel_abi() -> Option<u32> {
+    None
 }
 
 /// Restrictions on top of the writable paths (`gauntlet.agent.network`,
@@ -141,6 +155,13 @@ impl BashPolicy {
     /// else `Unavailable` (fail closed).
     pub fn landlock(writable: Vec<PathBuf>, hardening: Hardening, isolation: Option<isolate::Plan>) -> BashPolicy {
         let Some(abi) = kernel_abi() else {
+            if !cfg!(target_os = "linux") {
+                return BashPolicy::Unavailable(format!(
+                    "the default sandbox (Landlock) needs Linux, and this is {}, so bash is disabled \
+                     (set gauntlet.agent.sandbox = \"podman\", or false to run commands unconfined)",
+                    std::env::consts::OS
+                ));
+            }
             return BashPolicy::Unavailable(
                 "Landlock isn't available on this kernel, so bash is disabled \
                  (set gauntlet.agent.sandbox = false to run commands unconfined)"
@@ -439,6 +460,7 @@ fn parse(args: &[String]) -> Result<(Request, Vec<String>), String> {
     Ok((request, rest.cloned().collect()))
 }
 
+#[cfg(target_os = "linux")]
 fn restrict(request: &Request) -> Result<(), String> {
     landlock(request)?;
     // Landlock set no_new_privs, which seccomp needs.
@@ -446,9 +468,16 @@ fn restrict(request: &Request) -> Result<(), String> {
     rlimits(&request.limits)
 }
 
+/// Fail closed: there's nothing to confine the command with.
+#[cfg(not(target_os = "linux"))]
+fn restrict(_request: &Request) -> Result<(), String> {
+    Err(format!("the sandbox helper needs Linux (Landlock), and this is {}", std::env::consts::OS))
+}
+
 /// Read and execute everywhere (or only beneath `--read`); full access only
 /// beneath `writable`; optionally TCP connect only to some ports; scoped signals and abstract
 /// unix sockets where the kernel supports them.
+#[cfg(target_os = "linux")]
 fn landlock(request: &Request) -> Result<(), String> {
     let mut ruleset = Ruleset::default()
         .handle_access(AccessFs::from_all(TARGET_ABI))
@@ -480,6 +509,7 @@ fn landlock(request: &Request) -> Result<(), String> {
 
 /// The seccomp filter: everything is allowed except these, which fail with
 /// EPERM. None of them is needed to build, test or run ordinary programs.
+#[cfg(target_os = "linux")]
 fn seccomp_filter() -> Result<Option<BpfProgram>, String> {
     let Ok(arch) = std::env::consts::ARCH.try_into() else { return Ok(None) };
     let blocked = [
@@ -515,6 +545,7 @@ fn seccomp_filter() -> Result<Option<BpfProgram>, String> {
     BpfProgram::try_from(filter).map(Some).map_err(|e| format!("seccomp: {e}"))
 }
 
+#[cfg(target_os = "linux")]
 fn seccomp() -> Result<(), String> {
     match seccomp_filter()? {
         Some(program) => seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: {e}")),
@@ -524,6 +555,7 @@ fn seccomp() -> Result<(), String> {
 }
 
 /// Lower the limits (never raise them) and turn off core dumps.
+#[cfg(target_os = "linux")]
 fn rlimits(limits: &[(String, u64)]) -> Result<(), String> {
     let set = |resource, value: u64| -> Result<(), String> {
         let mut current = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -631,6 +663,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_seccomp_filter_builds() {
         assert!(seccomp_filter().unwrap().is_some_and(|p| !p.is_empty()));
     }
@@ -639,6 +672,7 @@ mod tests {
     /// only makes system calls): keyctl and TIOCSTI fail with EPERM, an
     /// ordinary ioctl doesn't.
     #[test]
+    #[cfg(target_os = "linux")]
     fn the_seccomp_filter_blocks_keyrings_and_terminal_injection() {
         let program = seccomp_filter().unwrap().expect("a supported architecture");
         let errno = || std::io::Error::last_os_error().raw_os_error();

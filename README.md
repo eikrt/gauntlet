@@ -1,3 +1,9 @@
+
+On macOS (and other non-Linux systems) the Linux-only code is compiled out, so
+gauntlet should build there (not yet tried on a Mac) with the chat, tasks and
+reports working. But `true` and `"vm"` are Linux-only and report themselves
+unavailable, so bash is refused. `"podman"` (through `podman machine`) is
+untested there; `false` runs commands unconfined. The file tools work either way.
 <p align="center">
   <img src="logo.svg" alt="gauntlet logo" width="220">
 </p>
@@ -39,7 +45,8 @@ are a secondary view (ctrl+t) and the `--plain` / `report` commands.
 >   config file; gauntlet won't reload it by itself then, but check changes
 >   before `/reload`.
 > - With `sandbox = false` there's no sandbox at all. (On a kernel without
->   Landlock, bash is refused rather than run unsandboxed.) Older kernels
+>   Landlock, or on macOS and other non-Linux systems, bash is refused rather
+>   than run unsandboxed.) Older kernels
 >   enforce fewer restrictions.
 > - Models make mistakes and can be steered by text they read (prompt injection
 >   from files, web pages or tool output).
@@ -261,7 +268,7 @@ Tasks don't use the memory file; their prompts stay exactly as configured.
 
 With `gauntlet.agent` set (as in the default `gauntlet.lua`), the chat is a
 coding agent confined to the directory you launch gauntlet from (the working
-directory, not the config's location; it isn't configurable), with four built-in
+directory, not the config's location; it isn't configurable), with five built-in
 tools:
 
 - `read` — a file with line numbers (whole, `offset`/`limit`, or several
@@ -272,6 +279,14 @@ tools:
   output streamed into the transcript. When `rg` (ripgrep) is on `PATH`, the system prompt
   and the tool description tell the agent to search with it instead of `grep`
   or `find` (it skips .gitignored files and is much faster).
+- `ask_user` — 1–4 multiple-choice questions (2–4 options each, optionally
+  multi-select, always with a free-text "Other"), shown in a panel over the
+  prompt box: ↑/↓ and enter (or 1–9) pick, space toggles a multi-select
+  option, ←/→ switch questions, typing on "Other" writes your own answer,
+  and with several questions a Submit tab reviews them. Esc dismisses the
+  questions (the model is told to go on with its best guess) and ctrl+c stops
+  the reply. It's a question, not a permission, so it's asked in every mode,
+  plan mode included. Background agents don't get it.
 
 The file tools can't leave the working directory (symlinks included); `bash`
 starts there and can only write there (and in temp dirs), see the sandbox below. The agent must `read` a file
@@ -285,7 +300,7 @@ Shift+Tab cycles the mode, shown under the prompt:
 |---|---|
 | manual | Asks before every write, edit and command: `y` once, `a` always (this kind of edit, or commands starting with the same word) for the session, `n` deny (the model is told and carries on), Esc stops the reply. Commands matching `allow` run without asking. |
 | ⏵⏵ auto | Runs everything without asking. Switching to auto while asked approves the pending call. |
-| ⏸ plan | Read-only: only `read` is offered (no Lua tools either), and the model is told to reply with a plan. Switch modes to let it carry the plan out. |
+| ⏸ plan | Read-only: only `read` and `ask_user` are offered (no Lua tools either), and the model is told to reply with a plan. Switch modes to let it carry the plan out. |
 
 `allow` prefixes and `a` only apply to plain commands, not to ones containing
 `; & | $ \` ( ) < >` or newlines, so an allowed prefix can't chain on another
@@ -360,7 +375,7 @@ from the team's start until every story point is done), and
 `gauntlet.json.encode/decode` convert between Lua values and JSON.
 
 **Background agents** (`app.spawn`) each have their own conversation, the
-built-in read/write/edit/bash tools in the agent's working directory (same
+built-in read/write/edit/bash tools (not `ask_user`) in the agent's working directory (same
 Landlock sandbox), plus the Lua `tools` you give them (same format as chat
 tools; handlers can close over per-agent state). Without a `prompt` an agent
 starts idle and its first `gauntlet.wake` starts it. They never ask for approval

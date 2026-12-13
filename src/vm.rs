@@ -101,6 +101,9 @@ impl std::fmt::Debug for RunningHandle {
 
 /// QEMU and KVM are usable (and Nix, unless you bring your own guest).
 pub fn available(settings: &Settings) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!("the VM sandbox needs Linux (QEMU microvm with KVM), and this is {}", std::env::consts::OS));
+    }
     let found = |p: &str| Command::new(p).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
     if !found("qemu-system-x86_64") {
         return Err("qemu-system-x86_64 isn't installed".into());
@@ -488,6 +491,8 @@ pub fn agent(args: &[String]) -> ! {
             }
             continue;
         }
+        // The guest is always Linux; the cfg only keeps other hosts compiling.
+        #[cfg(target_os = "linux")]
         if let Some(hide) = msg["setup"]["hide"].as_array() {
             for path in hide.iter().filter_map(Value::as_str) {
                 let (Ok(src), Ok(dst)) = (std::ffi::CString::new("/dev/null"), std::ffi::CString::new(path)) else { continue };

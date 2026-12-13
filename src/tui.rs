@@ -21,6 +21,7 @@ use crate::chat::{self, Chat, ToolEntry, ToolStatus};
 use agents::BackgroundAgent;
 
 mod agents;
+mod ask;
 mod dashboard;
 mod form;
 mod profile;
@@ -331,6 +332,8 @@ enum BatchState {
     /// Waiting for y/a/n; the key is what `a` remembers.
     Approval(Prepared, Option<String>),
     Bash { id: u64, handle: BashHandle },
+    /// `ask_user`: the dialog is open.
+    Ask(ask::AskDialog),
 }
 
 /// A summarization of older messages (`/compact`, or automatic when the
@@ -498,7 +501,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         config.targets[0].name
     );
     if let Some(agent) = &config.agent {
-        welcome += &format!("\nagent in {} · read, write, edit, bash · shift+tab: manual → auto → plan · /undo reverts the last change", agent.root.display());
+        welcome += &format!("\nagent in {} · read, write, edit, bash, ask_user · shift+tab: manual → auto → plan · /undo reverts the last change", agent.root.display());
         welcome += &format!("\n{}", agent.bash_policy().describe());
     }
     let waiting: Vec<String> = config.modules.iter().filter(|m| !m.approved).filter_map(|m| m.file.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
@@ -654,6 +657,12 @@ impl App {
                 continue;
             }
             let key = match event::read()? {
+                Event::Paste(text) if self.view == View::Chat && self.asking() => {
+                    if let Some(dialog) = self.ask_dialog() {
+                        dialog.paste(&text);
+                    }
+                    continue;
+                }
                 Event::Paste(text) if self.view == View::Chat => {
                     self.chat.paste(&text);
                     continue;
@@ -664,6 +673,7 @@ impl App {
             let quit = match self.view {
                 _ if self.form.is_some() => self.form_key(key),
                 _ if self.picker.is_some() => self.picker_key(key),
+                View::Chat if self.asking() => self.ask_key(key),
                 View::Chat => self.chat_key(key),
                 View::Tasks => self.tasks_key(key),
                 View::Team => self.team_key(key),
@@ -790,7 +800,7 @@ impl App {
         let settings = &self.config.chat;
         let mut parts = Vec::new();
         match &self.workspace {
-            Some(workspace) => parts.push(agent::system_prompt(self.mode, &workspace.root, &workspace.bash)),
+            Some(workspace) => parts.push(agent::system_prompt(self.mode, &workspace.root, &workspace.bash, true)),
             // A plain chat still gets the date and OS.
             None => parts.push(agent::environment()),
         }
@@ -949,6 +959,14 @@ impl App {
                     self.finish_call(result);
                     continue;
                 }
+                Some(Prepared::Ask(questions)) => {
+                    // A question, not a permission: asked in every mode.
+                    let index = self.chat.push_tool(ToolEntry::new(ask::AskDialog::title(&questions), ToolStatus::Asking));
+                    let batch = self.batch.as_mut().expect("checked");
+                    batch.entry = index;
+                    batch.state = BatchState::Ask(ask::AskDialog::new(questions));
+                    return;
+                }
                 Some(p) => p,
             };
             let mut entry = match &prepared {
@@ -959,7 +977,7 @@ impl App {
                     e
                 }
                 Prepared::Bash { command, .. } => ToolEntry::new(format!("bash  {command}"), ToolStatus::Done),
-                Prepared::Done { .. } => unreachable!("handled above"),
+                Prepared::Done { .. } | Prepared::Ask(_) => unreachable!("handled above"),
             };
             let key = agent::approval_key(&prepared);
             let allowed = match &prepared {
@@ -1035,7 +1053,7 @@ impl App {
                     }
                 }
             }
-            Prepared::Done { .. } => {}
+            Prepared::Done { .. } | Prepared::Ask(_) => {}
         }
     }
 
@@ -1089,6 +1107,7 @@ impl App {
                 Some(ToolStatus::Skipped("stopped by the user (killed)".into()))
             }
             BatchState::Approval(..) => Some(ToolStatus::Denied),
+            BatchState::Ask(_) => Some(ToolStatus::Skipped("stopped by the user".into())),
             BatchState::Idle => None,
         };
         if let (Some(status), Some(entry)) = (status, self.chat.tool_mut(batch.entry)) {
@@ -1994,6 +2013,7 @@ impl App {
 
     fn draw(&mut self, frame: &mut Frame) {
         self.draw_view(frame);
+        self.draw_ask(frame);
         self.draw_picker(frame);
         self.draw_form(frame);
     }

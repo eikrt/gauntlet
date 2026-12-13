@@ -1,6 +1,8 @@
 //! The Landlock helper, run through the real binary: writes are confined to
 //! the `--write` paths, reads and execution are not.
 
+#![cfg(target_os = "linux")]
+
 use std::path::PathBuf;
 use std::process::Command;
 

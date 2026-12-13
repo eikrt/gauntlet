@@ -13,8 +13,6 @@
 //! "whiteout") means deleted, and a directory with the `user.overlay.opaque`
 //! xattr replaces the project's directory instead of merging with it.
 
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
@@ -48,11 +46,20 @@ fn is_whiteout(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == 0)
 }
 
+#[cfg(target_os = "linux")]
 fn is_opaque(dir: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     let (Ok(path), Ok(name)) = (CString::new(dir.as_os_str().as_bytes()), CString::new("user.overlay.opaque")) else { return false };
     let mut value = [0u8; 4];
     let n = unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
     n > 0 && value[0] == b'y'
+}
+
+/// Only overlayfs (Linux) marks directories opaque.
+#[cfg(not(target_os = "linux"))]
+fn is_opaque(_dir: &Path) -> bool {
+    false
 }
 
 /// Where a path of the merged view comes from.

@@ -19,6 +19,10 @@
 //! Mounts are done before forking; the child mounts its `/proc` and goes on
 //! to Landlock, seccomp and exec, while the parent waits for it (relaying
 //! proxy connections) and exits with its status.
+//!
+//! All of this is Linux-only: elsewhere `available` says so and `enter`/`fork`
+//! fail.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::ffi::CString;
 use std::net::TcpListener;
@@ -58,6 +62,9 @@ pub enum Net {
 /// Whether this kernel lets unprivileged users create user namespaces
 /// (checked from the sysctls; the helper still fails closed if it can't).
 pub fn available() -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err(format!("namespaces are Linux-only, and this is {}", std::env::consts::OS));
+    }
     let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string());
     if read("/proc/sys/user/max_user_namespaces").is_some_and(|n| n == "0") {
         return Err("user namespaces are disabled (user.max_user_namespaces = 0)".into());
@@ -116,6 +123,7 @@ pub fn files_to_hide(root: &Path, patterns: &[String]) -> Vec<PathBuf> {
 
 /// Enter the namespaces and set up the mounts. Returns the proxy listener
 /// (bound to loopback inside the new network namespace) when there is one.
+#[cfg(target_os = "linux")]
 pub fn enter(plan: &Plan) -> Result<Option<Proxy>, String> {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
@@ -221,6 +229,7 @@ pub struct Proxy {
 /// enter the PID namespace, and fork: the child (its PID 1) mounts its own
 /// /proc and returns to finish restricting itself and exec the command. The
 /// parent waits and exits with the child's status; it never returns.
+#[cfg(target_os = "linux")]
 pub fn fork(proxy: Option<Proxy>) -> Result<(), String> {
     let mut forwarder = None;
     if let Some(proxy) = proxy {
@@ -260,6 +269,17 @@ pub fn fork(proxy: Option<Proxy>) -> Result<(), String> {
 
 /// The forwarder: connections to the loopback listener go to gauntlet's proxy
 /// socket. Runs until killed.
+#[cfg(not(target_os = "linux"))]
+pub fn enter(_plan: &Plan) -> Result<Option<Proxy>, String> {
+    available().map(|_| None)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn fork(_proxy: Option<Proxy>) -> Result<(), String> {
+    available()
+}
+
+#[cfg(target_os = "linux")]
 fn forward(proxy: Proxy) -> ! {
     // Connect relative to the socket's directory, whatever is mounted over it.
     if unsafe { libc::fchdir(proxy.dir.as_raw_fd()) } != 0 {
@@ -287,6 +307,7 @@ pub fn proxy_env(proxy: &Proxy) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn relay(client: std::net::TcpStream, upstream: UnixStream) {
     let (Ok(mut client_read), Ok(mut upstream_write)) = (client.try_clone(), upstream.try_clone()) else { return };
     let up = std::thread::spawn(move || {
@@ -299,6 +320,7 @@ fn relay(client: std::net::TcpStream, upstream: UnixStream) {
     let _ = up.join();
 }
 
+#[cfg(target_os = "linux")]
 fn open_path(path: &Path) -> Result<OwnedFd, String> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
@@ -308,10 +330,12 @@ fn open_path(path: &Path) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(target_os = "linux")]
 fn write(path: &str, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("{path}: {e}"))
 }
 
+#[cfg(target_os = "linux")]
 fn mount(source: Option<&str>, target: &Path, fstype: Option<&str>, flags: libc::c_ulong, data: Option<&str>) -> Result<(), String> {
     let c = |s: &str| CString::new(s).map_err(|e| e.to_string());
     let source = source.map(c).transpose()?;
@@ -327,6 +351,7 @@ fn mount(source: Option<&str>, target: &Path, fstype: Option<&str>, flags: libc:
 }
 
 /// Bring up `lo` in the new network namespace.
+#[cfg(target_os = "linux")]
 fn loopback_up() -> Result<(), String> {
     unsafe {
         let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
