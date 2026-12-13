@@ -85,6 +85,7 @@ qwen4-35b-a3b, and the rules alone get 30. Re-measure after editing
 | `debugger` | Reproduce, localise, hypothesise, fix the cause, prove it, report. No "change it and see". | auto or manual |
 | `tdd` | Red/green/refactor, one test at a time; never edit a test to make it pass. | auto or manual |
 | `codebase-guide` | Questions about the repo: answer first, then `path:line`, flow, caveats. | plan |
+| `explorer` | A guided tour of an unfamiliar repo (what `/explore` asks for): layout, runtime flow, key pieces, build/test, where to start. Picked by the rules, not offered to the router. | any |
 | `commit-message` | Commit messages and PR descriptions from the actual diff, in the repo's style. | any |
 | `concise` | Plain chat: answer first, no preamble or closing. Composes with the others. | any |
 | `rubber-duck` | Thinking partner that asks one question at a time and doesn't solve. | plain chat |

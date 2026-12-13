@@ -101,7 +101,7 @@ impl App {
              -- gauntlet.editor = {editor}\n",
             config = self.config_path.file_name().map_or("the config".into(), |n| n.to_string_lossy().into_owned()),
             temperature = chat.temperature,
-            max_tokens = chat.max_tokens,
+            max_tokens = chat.max_tokens.map_or("nil  -- unset: the server's context size (local), else 4096".into(), |n| n.to_string()),
             max_turns = chat.max_turns,
             editor = lua_str(&self.config.editor.join(" ")),
         )

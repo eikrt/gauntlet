@@ -183,11 +183,17 @@ impl Task {
     }
 }
 
+/// `gauntlet.chat.max_tokens` when it's unset and the context size is unknown
+/// (hosted targets, or a local server that hasn't answered `/props`).
+pub const DEFAULT_MAX_TOKENS: u32 = 4096;
+
 /// Settings for the interactive chat (`gauntlet.chat`).
 #[derive(Debug, Clone)]
 pub struct ChatSettings {
     pub system: Option<String>,
-    pub max_tokens: u32,
+    /// Longest reply, thinking included. Unset: the server's context size
+    /// (`n_ctx`) on local targets, else `DEFAULT_MAX_TOKENS` (`App::max_tokens`).
+    pub max_tokens: Option<u32>,
     pub temperature: f64,
     /// `gauntlet.chat.tools`, same format as task tools.
     pub tools: Vec<Tool>,
@@ -609,7 +615,7 @@ pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn 
     let (tools, schemas) = parse_tools(&lua, lua.unpack(get("tools")?)?, &src, "gauntlet.chat")?;
     let chat = ChatSettings {
         system: lua.unpack(get("system")?)?,
-        max_tokens: lua.unpack::<Option<u32>>(get("max_tokens")?)?.unwrap_or(4096),
+        max_tokens: lua.unpack::<Option<u32>>(get("max_tokens")?)?.map(|n| n.max(1)),
         temperature: lua.unpack::<Option<f64>>(get("temperature")?)?.unwrap_or(0.7),
         max_turns: lua.unpack::<Option<u32>>(get("max_turns")?)?.unwrap_or(if agent.is_some() { 50 } else { 8 }).max(1),
         auto_compact: match get("auto_compact")? {

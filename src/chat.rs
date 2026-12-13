@@ -284,18 +284,18 @@ impl Chat {
     }
 
     /// Start a reply to `prompt`; returns the request to send.
-    pub fn begin(&mut self, prompt: String, model: &str, settings: &ChatSettings, extras: Extras) -> Request {
+    pub fn begin(&mut self, prompt: String, model: &str, settings: &ChatSettings, max_tokens: u32, extras: Extras) -> Request {
         self.prompt_start = self.messages.len();
         self.messages.push(json!({ "role": "user", "content": prompt }));
         self.revision += 1;
         self.entries.push(Entry::User(prompt));
         self.turns = 0;
-        self.next(model, settings, extras)
+        self.next(model, settings, max_tokens, extras)
     }
 
     /// A new assistant entry and the request for it (the first turn, or a
     /// follow-up after tool results).
-    pub fn next(&mut self, model: &str, settings: &ChatSettings, extras: Extras) -> Request {
+    pub fn next(&mut self, model: &str, settings: &ChatSettings, max_tokens: u32, extras: Extras) -> Request {
         self.turns += 1;
         self.entries.push(Entry::Assistant {
             model: model.to_string(),
@@ -314,7 +314,7 @@ impl Chat {
             messages.push(json!({ "role": "system", "content": system }));
         }
         messages.extend(self.messages.iter().cloned());
-        Request { messages, tools: extras.tools, max_tokens: settings.max_tokens, temperature: settings.temperature, extra: None }
+        Request { messages, tools: extras.tools, max_tokens, temperature: settings.temperature, extra: None }
     }
 
     fn current(&mut self) -> Option<&mut Entry> {
@@ -431,7 +431,7 @@ impl Chat {
 
     /// The summarization request for `messages[..cut]`, as a plain-text
     /// transcript (tool output shortened) so it fits and needs no tools.
-    pub fn compaction_request(&self, cut: usize, settings: &ChatSettings, focus: &str, max_chars: usize) -> Request {
+    pub fn compaction_request(&self, cut: usize, max_tokens: u32, focus: &str, max_chars: usize) -> Request {
         let transcript = transcript(&self.messages[..cut], max_chars);
         let mut instructions = String::from(
             "Summarize the conversation below so that it can continue without it. Keep: what the user wants \
@@ -447,7 +447,7 @@ impl Chat {
             json!({ "role": "system", "content": "You write compact, faithful summaries of conversations between a user and an AI coding assistant." }),
             json!({ "role": "user", "content": format!("{instructions}\n\n<conversation>\n{transcript}\n</conversation>") }),
         ];
-        Request { messages, tools: None, max_tokens: settings.max_tokens.max(2048), temperature: 0.2, extra: None }
+        Request { messages, tools: None, max_tokens: max_tokens.max(2048), temperature: 0.2, extra: None }
     }
 
     /// Replace `messages[..cut]` with the summary. The kept part may start

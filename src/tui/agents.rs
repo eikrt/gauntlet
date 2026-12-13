@@ -467,12 +467,12 @@ impl App {
     }
 
     fn agent_send_now(&mut self, i: usize, text: String) {
-        let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let target = self.agent_target(&self.agents[i]);
+        let (model, max_tokens) = (self.config.targets[target].name.clone(), self.max_tokens(target));
         let adaptation = self.agent_adaptation(i);
         let a = &mut self.agents[i];
         let extras = a.extras(adaptation);
-        let mut request = a.chat.begin(text, &model, &self.config.chat, extras);
-        request.max_tokens = a.max_tokens.unwrap_or(request.max_tokens);
+        let request = a.chat.begin(text, &model, &self.config.chat, a.max_tokens.unwrap_or(max_tokens), extras);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
     }
@@ -487,12 +487,12 @@ impl App {
     }
 
     fn agent_next_now(&mut self, i: usize) {
-        let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let target = self.agent_target(&self.agents[i]);
+        let (model, max_tokens) = (self.config.targets[target].name.clone(), self.max_tokens(target));
         let adaptation = self.agent_adaptation(i);
         let a = &mut self.agents[i];
         let extras = a.extras(adaptation);
-        let mut request = a.chat.next(&model, &self.config.chat, extras);
-        request.max_tokens = a.max_tokens.unwrap_or(request.max_tokens);
+        let request = a.chat.next(&model, &self.config.chat, a.max_tokens.unwrap_or(max_tokens), extras);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
     }
@@ -511,9 +511,11 @@ impl App {
     fn agent_compact(&mut self, i: usize, mid_turn: bool, then: AgentAfter, why: &str) -> bool {
         let Some(cut) = self.agents[i].chat.compact_cut(mid_turn) else { return false };
         // Roughly half the window at ~4 characters per token, as for the chat.
-        let max_chars = self.context_size(self.agent_target(&self.agents[i])).map_or(200_000, |n| n as usize * 2);
+        let target = self.agent_target(&self.agents[i]);
+        let max_chars = self.context_size(target).map_or(200_000, |n| n as usize * 2);
+        let max_tokens = self.agents[i].max_tokens.unwrap_or(self.max_tokens(target));
         let a = &mut self.agents[i];
-        let request = a.chat.compaction_request(cut, &self.config.chat, "", max_chars);
+        let request = a.chat.compaction_request(cut, max_tokens, "", max_chars);
         let entry = a.chat.push_tool(ToolEntry::new(format!("{why}: compacting {cut} earlier messages"), ToolStatus::Running(Instant::now())));
         let job = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Compacting(AgentCompaction { job, entry, cut, then });

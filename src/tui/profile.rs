@@ -458,7 +458,7 @@ mod tests {
     fn system_text_precedence() {
         let settings = config::ChatSettings {
             system: Some("config".into()),
-            max_tokens: 1,
+            max_tokens: Some(1),
             temperature: 0.0,
             tools: Vec::new(),
             tool_schemas: None,
@@ -540,6 +540,9 @@ mod tests {
         let auto = Some("auto");
         assert_eq!(pick(Some("plan"), "How does the job queue pick a slot?", None, false, false), names(&["codebase-guide"]));
         assert_eq!(pick(Some("plan"), "add a /prompt command", None, false, false), names(&["planner"]));
+        // What /explore sends: a tour, in any mode.
+        assert_eq!(pick(Some("plan"), "Give me a tour of this codebase.", None, true, false), names(&["explorer"]));
+        assert_eq!(pick(auto, "Give me a tour of this codebase, focused on src/tui.", None, true, false), names(&["agent-default", "explorer"]));
         assert_eq!(pick(auto, "cargo test fails with a panic in config.rs", None, false, false), names(&["agent-default", "debugger"]));
         assert_eq!(pick(auto, "cargo test fails", None, false, true), names(&["agent-small-model", "debugger"]));
         assert_eq!(pick(Some("manual"), "review my diff", None, true, false), names(&["agent-default", "reviewer"]));

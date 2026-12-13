@@ -62,7 +62,7 @@ cargo run -- report            # task × model summary of results/*.jsonl
 Without a CONFIG argument, gauntlet uses `./gauntlet.lua`, else
 `~/.gauntlet/gauntlet.lua`, so it can be started in any project directory. If
 neither exists and you're at a terminal, it offers to create `~/.gauntlet` with
-the defaults built into the binary: `gauntlet.lua`, `modules/` (`/team`,
+the defaults built into the binary: `gauntlet.lua`, `modules/` (`/team`, `/explore`,
 `/wtree`), `prompts/` and `.env.example`. Files that already exist there are
 kept. Edit `~/.gauntlet/gauntlet.lua` to set your server and models.
 
@@ -89,9 +89,10 @@ next reply.
 
 Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
 picker; type to filter, enter picks), `/system
-[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
-from `gauntlet.chat = { system, max_tokens = 4096, temperature = 0.7,
-max_turns, auto_compact = 0.8, reasoning, tools }` (`max_turns`: requests per prompt, 50 with the agent, 8 without;
+[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
+from `gauntlet.chat = { system, max_tokens, temperature = 0.7,
+max_turns, auto_compact = 0.8, reasoning, tools }` (`max_tokens`: the longest reply, thinking included; unset, it's the
+server's context size (`n_ctx`) on a local server and 4096 on hosted APIs; `max_turns`: requests per prompt, 50 with the agent, 8 without;
 `reasoning`: `"off"`, `"low"` or `"high"`, sent like an agent's `app.spawn { reasoning }`, unset leaves the
 server's default). `/reasoning off|low|high|default` switches it for this run (`/reasoning config` goes back to
 the config's), and the status line shows it as `∴low` (`∴low n/a` when the model
@@ -223,7 +224,8 @@ The same person wrote the labels and the catalog descriptions, so expect somewha
 `context_size`, `turn`, the `previous` pick, `can_route` (a nil would go to
 the router) and `routed` (the router's choice, to combine with a base prompt).
 The default rules in `prompts/select.lua` pick `debugger` for failures,
-`reviewer` for reviews, `planner` or `codebase-guide` in plan mode, and so on.
+`reviewer` for reviews, `explorer` for a tour of the code (`/explore`),
+`planner` or `codebase-guide` in plan mode, and so on.
 Changing the mode re-runs the rules for the current prompt.
 
 `/prompt` shows the pick, `/prompt reviewer+concise` pins a combination, and
@@ -329,7 +331,7 @@ Actions take effect, in order, when `run` returns:
 | `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels; a field with `when = { <choice field> = <option> }` is shown and submitted only while that option is chosen |
 
 `app.spawn` also takes `max_tokens` (the longest reply, thinking included;
-default `gauntlet.chat.max_tokens`) and a directory of its own: `root`, with
+default `gauntlet.chat.max_tokens` or, unset, the model's default as for the chat) and a directory of its own: `root`, with
 `writable = {...}`, `env = { NAME = "value" }` and `reads = "project"` (the agent
 can read only there, plus system directories and toolchains). Without `root` an
 agent works where the chat does. `app.agents[i]` also has `usage` (`requests`,
@@ -538,6 +540,16 @@ Also: `/wtree` lists worktrees with their commits and uncommitted changes,
 `/wtree leave` returns to the main checkout without merging, `/wtree enter
 <name>` goes back into one, and `/wtree drop [name]` deletes one, branch and
 all. Needs the agent and a git repository with at least one commit.
+
+### Codebase tour (`/explore`, a module)
+
+`modules/explore.lua` asks the agent for a tour of the project it runs in:
+`/explore` covers the whole thing, `/explore <path|topic>` one directory, file
+or subsystem. It sends "Give me a tour of this codebase…", which the default
+rules (`prompts/select.lua`) answer with the `explorer` prompt: layout, the
+runtime flow as `path:line`, key pieces, build and test commands, where to
+start reading, and three follow-up questions. It doesn't change the mode; in
+plan mode the agent explores with `read` only. Ask follow-ups in the same chat.
 
 ### Benchmarks (`/benchmark`, a module)
 

@@ -77,7 +77,7 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 -- only needed when one is picked). The context window is 1M except for Haiku
 -- 4.5 (200K). Sampling parameters are rejected (400) by the Claude 5 models
 -- and Opus 4.7/4.8, so those drop `temperature` (`sampling = true` keeps it).
--- `max_tokens` is raised from the chat's 4096 so that an agent's `write` of a
+-- `max_tokens` is raised from the chat's default for hosted APIs (4096) so that an agent's `write` of a
 -- whole file isn't cut off mid tool call. The endpoint ignores
 -- `reasoning_effort`, so no reasoning level can be set; the Claude 5 models
 -- think by default, the older ones don't.
@@ -208,7 +208,8 @@ gauntlet.chat = { max_turns = 4096 }
 -- handler the reply continues with its result (up to `max_turns` requests per prompt: 50 with the agent, 8 without),
 -- without one the reply stops at the call.
 -- gauntlet.chat = {
---     system = "You are concise.", max_tokens = 4096, temperature = 0.7, max_turns = 4096,
+--     system = "You are concise.", temperature = 0.7, max_turns = 4096,
+--     max_tokens = 8192,    -- longest reply, thinking included (unset: n_ctx on a local server, else 4096)
 --     auto_compact = 0.8,   -- summarize older messages at 80% of the context window (false: off)
 --     reasoning = "low",    -- off, low or high (unset: the server's default); /reasoning switches it
 --     tools = {

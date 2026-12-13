@@ -775,7 +775,8 @@ impl App {
     /// Send a prompt whose system prompt is chosen (`chat.profile`).
     fn send_chosen(&mut self, text: String) {
         let extras = self.extras();
-        let request = self.chat.begin(text, &self.config.targets[self.target].name, &self.config.chat, extras);
+        let max_tokens = self.max_tokens(self.target);
+        let request = self.chat.begin(text, &self.config.targets[self.target].name, &self.config.chat, max_tokens, extras);
         self.send_chat(request);
     }
 
@@ -1378,7 +1379,8 @@ impl App {
 
     fn send_next_turn(&mut self) {
         let extras = self.extras();
-        let request = self.chat.next(&self.config.targets[self.target].name, &self.config.chat, extras);
+        let max_tokens = self.max_tokens(self.target);
+        let request = self.chat.next(&self.config.targets[self.target].name, &self.config.chat, max_tokens, extras);
         self.send_chat(request);
     }
 
@@ -1397,7 +1399,7 @@ impl App {
         // Roughly half the window at ~4 characters per token, leaving room
         // for the summary; generous when the window size is unknown.
         let max_chars = self.context_size(self.target).map_or(200_000, |n| n as usize * 2);
-        let request = self.chat.compaction_request(cut, &self.config.chat, focus, max_chars);
+        let request = self.chat.compaction_request(cut, self.max_tokens(self.target), focus, max_chars);
         let title = match then {
             AfterCompact::Nothing => format!("compact {cut} earlier messages"),
             _ => format!("context nearly full: compacting {cut} earlier messages"),
@@ -2056,6 +2058,19 @@ impl App {
     fn context_size(&self, target: usize) -> Option<u64> {
         let target = &self.config.targets[target];
         target.context.or_else(|| self.context_sizes.get(&target.server).copied().flatten())
+    }
+
+    /// The `max_tokens` of a chat or agent request on `target`: `gauntlet.chat.max_tokens`,
+    /// else on a local server its context size, since a thinking model's reasoning
+    /// counts against the limit and llama.cpp stops anyway once the context is full;
+    /// else `config::DEFAULT_MAX_TOKENS`.
+    pub(crate) fn max_tokens(&self, target: usize) -> u32 {
+        if let Some(n) = self.config.chat.max_tokens {
+            return n;
+        }
+        let t = &self.config.targets[target];
+        let local = if client::has_props(&t.server, &t.access) { self.context_size(target) } else { None };
+        local.map_or(config::DEFAULT_MAX_TOKENS, |n| n.clamp(1, u32::MAX as u64) as u32)
     }
 
     /// Ask each server we haven't asked yet for its context window, on

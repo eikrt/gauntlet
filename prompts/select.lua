@@ -57,6 +57,8 @@ local DEBUG = {
     "doesn't work", "does not work", "isn't working", "not working", "%f[%w]bug%f[%W]",
     "traceback", "stack trace", "exception", "segfault", "regression",
 }
+-- A tour of the project (what /explore sends), not one question about it.
+local TOUR = { "^give me a tour", "%f[%w]tour of", "^explore%f[%W]" }
 local QUESTION = { "^how ", "^where ", "^what ", "^why ", "^which ", "^explain", "^walk me through" }
 -- Short replies that continue the previous request rather than start one.
 local FOLLOW_UP = { "^ok", "^yes", "^no%f[%W]", "^go", "^continue", "^proceed", "^do it", "^sure", "^thanks", "^lgtm", "^next" }
@@ -71,6 +73,7 @@ return function(ctx)
     -- A plain chat has no tools; keep it short.
     if not ctx.mode then return { "concise" } end
 
+    if any(t, TOUR) then return with(ctx, "explorer") end
     if any(t, COMMIT) then return with(ctx, "commit-message") end
     if any(t, REVIEW) then return with(ctx, "reviewer") end
     if any(t, TDD) then return with(ctx, "tdd") end

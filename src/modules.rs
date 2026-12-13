@@ -815,6 +815,18 @@ mod tests {
         assert!(config::load(&dir.join("gauntlet.lua")).unwrap().commands.is_empty());
     }
 
+    /// The shipped `modules/explore.lua` sends a tour prompt (select.lua picks `explorer` for it).
+    #[test]
+    fn explore_module_sends_a_tour_prompt() {
+        let dir = setup("explore", "gauntlet.agent = true", &[("explore.lua", include_str!("../modules/explore.lua"))]);
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        assert_eq!(run(&cfg, "explore", "", &ctx(&dir)), [Action::Send("Give me a tour of this codebase.".into())]);
+        assert_eq!(
+            run(&cfg, "explore", "  src/tui ", &ctx(&dir)),
+            [Action::Send("Give me a tour of this codebase, focused on src/tui.".into())]
+        );
+    }
+
     /// The shipped `modules/wtree.lua` against a throwaway repository.
     #[test]
     fn wtree_module_creates_and_merges_a_worktree() {
