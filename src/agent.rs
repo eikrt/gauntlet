@@ -155,6 +155,16 @@ impl AgentSettings {
         BashPolicy::landlock(writable, hardening, isolation)
     }
 
+    /// The policy for a module's own directory (`app.spawn { root }`):
+    /// the config's, with reads confined to it if asked.
+    pub fn bash_policy_at(&self, root: &Path, writable: &[PathBuf], confined: bool) -> BashPolicy {
+        let mut settings = self.clone();
+        if confined {
+            settings.hardening.readable.get_or_insert_with(Vec::new);
+        }
+        settings.bash_policy_in(root, writable)
+    }
+
     /// `sandbox = "podman"`: a container with the project (and writable dirs)
     /// mounted, `hide` files masked, limits as `--ulimit`/`--memory`.
     fn podman_policy(&self, settings: &crate::podman::Settings, root: &Path, extra: &[PathBuf]) -> BashPolicy {
@@ -943,6 +953,13 @@ fn kill_inside(argv: Option<&[String]>) {
     if let Some([program, args @ ..]) = argv {
         let _ = Command::new(program).args(args).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
+}
+
+/// `command` with environment variables set first, so they reach it whatever
+/// the sandbox (names are checked when they're parsed).
+pub fn with_env(command: &str, env: &[(String, String)]) -> String {
+    let exports: String = env.iter().map(|(k, v)| format!("export {k}='{}'\n", v.replace('\'', "'\\''"))).collect();
+    exports + command
 }
 
 /// Run `command` with `bash -c` at `cwd` (under `policy`) on a new thread,

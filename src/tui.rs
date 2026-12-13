@@ -428,6 +428,12 @@ struct App {
     /// `/reasoning` for this run (`Some(None)`: the server's default);
     /// `None` follows `gauntlet.chat.reasoning`.
     reasoning: Option<Option<String>>,
+    /// Modules' timers (`app.every`) and when they're due next.
+    timers: Vec<(Instant, modules::TimerSpec)>,
+    /// Modules' running commands (`app.bash`), by id.
+    module_bash: HashMap<u64, (BashHandle, modules::BashSpec)>,
+    /// The last `gauntlet.prompts.adapt` failure, shown once.
+    adapt_error: Option<String>,
     /// Approval keys allowed for the rest of the session (`a`).
     always: HashSet<String>,
     /// A module's `app.set_root` (the agent works there instead).
@@ -535,6 +541,9 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         workspace: config.agent.as_ref().map(|a| Workspace::new(a.root.clone(), a.bash_policy())),
         mode: config.agent.as_ref().map_or(Mode::Manual, |a| a.mode),
         reasoning: None,
+        adapt_error: None,
+        timers: Vec::new(),
+        module_bash: HashMap::new(),
         always: HashSet::new(),
         batch: None,
         compaction: None,
@@ -579,6 +588,9 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
     app.enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
     terminal_extras(true, app.enhanced);
     let result = app.event_loop(terminal);
+    for (handle, _) in app.module_bash.values() {
+        handle.kill();
+    }
     terminal_extras(false, app.enhanced);
     ratatui::restore();
     result
@@ -623,7 +635,9 @@ impl App {
                 self.apply(report);
             }
             self.poll_config();
-            // Actions from module code that ran outside a command (tool handlers).
+            self.run_timers();
+            // Actions from module code that ran outside a command (tool
+            // handlers, timers, callbacks).
             for action in modules::take_actions() {
                 self.apply_action(action);
             }
@@ -787,6 +801,8 @@ impl App {
             }
         }
         parts.extend(profile::user_system(&self.chat, settings));
+        parts.extend(self.chat_adaptation());
+        let settings = &self.config.chat;
         let system = (!parts.is_empty()).then(|| parts.join("\n\n"));
         if self.workspace.is_none() {
             return chat::Extras { system, tools: settings.tool_schemas.clone() };
@@ -805,9 +821,7 @@ impl App {
     /// tasks shouldn't stall meanwhile.
     fn send_chat(&mut self, mut request: Request) {
         let target = &self.config.targets[self.target];
-        if let Some(level) = self.chat_reasoning() {
-            request.extra = Some(client::reasoning_extra(level, client::has_props(&target.server, &target.access)));
-        }
+        request.extra = self.chat_reasoning().and_then(|level| target.traits.reasoning_fields(level));
         let id = self.next_id;
         self.next_id += 1;
         let job = Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity: "chat".into(), slot: None };
@@ -819,6 +833,20 @@ impl App {
     /// The chat's reasoning level: `/reasoning`, else `gauntlet.chat.reasoning`.
     fn chat_reasoning(&self) -> Option<&str> {
         self.reasoning.as_ref().unwrap_or(&self.config.chat.reasoning).as_deref()
+    }
+
+    /// Put the chat on a model: its prompt is chosen again for it, and a
+    /// reasoning level it lacks is pointed out.
+    fn set_target(&mut self, target: usize) {
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        self.model_changed();
+        let t = &self.config.targets[target];
+        if let Some(why) = self.chat_reasoning().and_then(|level| t.traits.unsupported(&t.name, level)) {
+            self.chat.info(format!("{why}; using its default"));
+        }
     }
 
     /// A chat reply or its tool calls are in progress.
@@ -1144,8 +1172,8 @@ impl App {
             "model" | "models" if arg.is_empty() => self.open_model_picker(None),
             "model" | "models" => match self.config.targets.iter().position(|t| t.name == arg || t.model == arg) {
                 Some(t) => {
-                    self.target = t;
                     self.chat.info(format!("model → {}", self.config.targets[t].name));
+                    self.set_target(t);
                 }
                 None => self.chat.info(format!("no model named '{arg}' (see /model)")),
             },
@@ -1179,15 +1207,24 @@ impl App {
             "reasoning" if arg.is_empty() => {
                 let level = self.chat_reasoning().unwrap_or("default (the server's)");
                 let from = if self.reasoning.is_some() { "/reasoning" } else { "gauntlet.chat.reasoning" };
-                self.chat.info(format!("reasoning: {level} (from {from}; /reasoning off|low|high|default|config)"));
+                let t = &self.config.targets[self.target];
+                let note = self.chat_reasoning().and_then(|l| t.traits.unsupported(&t.name, l)).map(|why| format!("\n{why}; using its default")).unwrap_or_default();
+                self.chat.info(format!("reasoning: {level} (from {from}; /reasoning off|low|high|default|config){note}"));
             }
             "reasoning" if arg == "config" => {
                 self.reasoning = None;
+                self.model_changed();
                 self.chat.info(format!("reasoning → {} (gauntlet.chat.reasoning)", self.chat_reasoning().unwrap_or("default")));
             }
             "reasoning" => match client::reasoning_level(arg) {
                 Ok(level) => {
+                    let t = &self.config.targets[self.target];
+                    if let Some(why) = level.as_ref().and_then(|l| t.traits.unsupported(&t.name, l)) {
+                        self.chat.info(format!("{why}; nothing changed"));
+                        return false;
+                    }
                     self.reasoning = Some(level);
+                    self.model_changed();
                     self.chat.info(format!("reasoning → {arg} (from the next request)"));
                 }
                 Err(e) => self.chat.info(e),
@@ -1419,16 +1456,7 @@ impl App {
             self.chat.info(format!("unknown command /{name} — /help lists them"));
             return false;
         };
-        let ctx = modules::Context {
-            cwd: self.cwd.clone(),
-            root: self.workspace.as_ref().map(|w| w.root.clone()),
-            busy: self.chat_busy(),
-            model: self.config.targets[self.target].name.clone(),
-            mode: format!("{:?}", self.mode).to_lowercase(),
-            data_dir: self.sessions.clone(),
-            agents: self.agent_infos(),
-            models: self.config.targets.iter().map(|t| t.name.clone()).collect(),
-        };
+        let ctx = self.module_context();
         match command.run(&self.config.lua, arg, &ctx) {
             Err(e) => self.chat.info(e),
             Ok(actions) => {
@@ -1438,6 +1466,20 @@ impl App {
             }
         }
         false
+    }
+
+    /// The app as module code sees it now.
+    fn module_context(&self) -> modules::Context {
+        modules::Context {
+            cwd: self.cwd.clone(),
+            root: self.workspace.as_ref().map(|w| w.root.clone()),
+            busy: self.chat_busy(),
+            model: self.config.targets[self.target].name.clone(),
+            mode: format!("{:?}", self.mode).to_lowercase(),
+            data_dir: self.sessions.clone(),
+            agents: self.agent_infos(),
+            models: self.config.targets.iter().map(|t| t.name.clone()).collect(),
+        }
     }
 
     fn apply_action(&mut self, action: modules::Action) {
@@ -1468,6 +1510,17 @@ impl App {
                 }
             }
             modules::Action::Spawn(spec) => self.spawn_agent(*spec),
+            modules::Action::Bash(spec) => self.start_module_bash(*spec),
+            modules::Action::SaveAgent(name, path) => {
+                let Some(agent) = self.agents.iter().find(|a| a.name == name) else {
+                    return self.chat.info(format!("no agent called {name} to save"));
+                };
+                let json = serde_json::to_string_pretty(&agent.chat.messages).unwrap_or_default();
+                if let Err(e) = std::fs::write(&path, json) {
+                    self.chat.info(format!("can't save {name}'s conversation to {}: {e}", path.display()));
+                }
+            }
+            modules::Action::Every(timer) => self.timers.push((Instant::now(), *timer)),
             modules::Action::Wake(name, text) => self.wake_agent(&name, text),
             modules::Action::Stop(name) => self.stop_agents(name.as_deref()),
             modules::Action::Resume(name) => self.resume_agents(name.as_deref()),
@@ -1532,6 +1585,7 @@ impl App {
         if let Report::Finished(id, result) = &report {
             self.usage.finished(*id, result);
         }
+        let Some(report) = self.module_report(report) else { return };
         // Background agents' requests and commands first.
         let Some(report) = self.agent_report(report) else { return };
         if let Some(id) = self.compaction.as_ref().map(|c| c.id) {
@@ -1830,7 +1884,7 @@ impl App {
             for (t, target) in new.targets.iter().enumerate() {
                 let carried = previous
                     .as_mut()
-                    .and_then(|p| old_targets.iter().position(|o| o == target).map(|o| std::mem::take(&mut p.cells[o])))
+                    .and_then(|p| old_targets.iter().position(|o| o.same_for_tasks(target)).map(|o| std::mem::take(&mut p.cells[o])))
                     .filter(|_| task.targets.contains(&t));
                 match carried {
                     Some(cell) => state.cells[t] = cell,
@@ -1872,6 +1926,9 @@ impl App {
         let index = selected.and_then(|name| self.config.tasks.iter().position(|t| t.name == name));
         self.table.select(index.or((!self.config.tasks.is_empty()).then_some(0)));
         self.target = self.config.targets.iter().position(|t| t.name == selected_target).unwrap_or(0);
+        self.adapt_error = None;
+        // The model's tier or reasoning levels may have changed, or the rules.
+        self.model_changed();
         self.scroll = None;
         self.enqueue_cells(rerun);
 
@@ -1900,7 +1957,7 @@ impl App {
 
     fn select_target(&mut self, delta: isize) {
         let len = self.config.targets.len() as isize;
-        self.target = (self.target as isize + delta).rem_euclid(len) as usize;
+        self.set_target((self.target as isize + delta).rem_euclid(len) as usize);
         self.scroll = None;
     }
 
@@ -2084,7 +2141,7 @@ impl App {
             spans.push(format!(" {profile}").magenta());
         }
         if let Some(level) = self.chat_reasoning() {
-            spans.push(format!(" ∴{level}").dark_gray());
+            spans.push(format!(" ∴{}", target.traits.level_label(level)).dark_gray());
         }
         // Requests in flight on this server, when it runs several at once.
         let (running, limit) = self.jobs.load(&target.server);

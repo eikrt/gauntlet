@@ -94,8 +94,8 @@ impl App {
             Some(name) => self.set_agent_model(Some(&name), model),
             None => {
                 if let Some(t) = model.and_then(|m| self.config.targets.iter().position(|t| t.name == m)) {
-                    self.target = t;
                     self.chat.info(format!("model → {}", self.config.targets[t].name));
+                    self.set_target(t);
                 }
             }
         }

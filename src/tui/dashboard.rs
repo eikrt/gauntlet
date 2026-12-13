@@ -89,6 +89,13 @@ impl Ledger {
         }
     }
 
+    /// An agent's usage since launch, over all its models (and any earlier
+    /// agent of that name).
+    pub(super) fn agent(&self, name: &str) -> modules::AgentUsage {
+        let t = Ledger::sum(self.rows.iter().filter(|((s, _), _)| matches!(s, Source::Agent(n) if n == name)).map(|(_, t)| t));
+        modules::AgentUsage { requests: t.requests, failed: t.failed, prompt: t.prompt, completion: t.completion, cost: t.cost, unpriced: t.unpriced }
+    }
+
     fn sum<'a>(rows: impl Iterator<Item = &'a Tally>) -> Tally {
         let mut total = Tally::default();
         rows.for_each(|t| total.add(t));

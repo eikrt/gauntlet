@@ -61,6 +61,15 @@ pub(super) struct BackgroundAgent {
     /// A "context exceeded" error already led to a compaction; another one
     /// stops the agent instead of compacting in a loop.
     compact_retry: bool,
+    /// `app.spawn { max_tokens }`: its replies' limit instead of the chat's.
+    max_tokens: Option<u32>,
+    /// It works in a directory of its own (`app.spawn { root }`), not the
+    /// chat's, so the review overlay isn't for it.
+    pub(super) placed: bool,
+    /// Set for its bash commands.
+    env: Vec<(String, String)>,
+    /// Usage of earlier agents with its name, to subtract.
+    usage_before: modules::AgentUsage,
 }
 
 enum AgentState {
@@ -115,10 +124,14 @@ impl BackgroundAgent {
         }
     }
 
-    fn extras(&self) -> chat::Extras {
+    /// `adaptation`: the prompts `gauntlet.prompts.adapt` adds for its model.
+    fn extras(&self, adaptation: Option<String>) -> chat::Extras {
         let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash);
         if !self.system.is_empty() {
             system = format!("{system}\n\n{}", self.system);
+        }
+        if let Some(text) = adaptation {
+            system = format!("{system}\n\n{text}");
         }
         let mut tools = agent::schemas(self.mode);
         tools.extend(self.schemas.iter().cloned());
@@ -130,7 +143,25 @@ impl App {
     pub(super) fn agent_infos(&self) -> Vec<modules::AgentInfo> {
         self.agents
             .iter()
-            .map(|a| modules::AgentInfo { name: a.name.clone(), status: a.status().into(), model: self.config.targets[self.agent_target(a)].name.clone() })
+            .map(|a| {
+                let (now, before) = (self.usage.agent(&a.name), &a.usage_before);
+                modules::AgentInfo {
+                    name: a.name.clone(),
+                    status: a.status().into(),
+                    model: self.config.targets[self.agent_target(a)].name.clone(),
+                    usage: modules::AgentUsage {
+                        requests: now.requests - before.requests,
+                        failed: now.failed - before.failed,
+                        prompt: now.prompt - before.prompt,
+                        completion: now.completion - before.completion,
+                        cost: (now.cost - before.cost).max(0.0),
+                        unpriced: now.unpriced - before.unpriced,
+                    },
+                    error: a.chat.last_error().map(str::to_string),
+                    cut: a.chat.last_cut(),
+                    silent: a.chat.last_silent(),
+                }
+            })
             .collect()
     }
 
@@ -154,11 +185,45 @@ impl App {
             a.chat.info(format!("model → {label}"));
             changed.push(a.name.clone());
         }
+        for i in 0..self.agents.len() {
+            if changed.contains(&self.agents[i].name) {
+                self.note_reasoning(i);
+            }
+        }
         match (changed.is_empty(), name) {
             (true, Some(n)) => self.chat.info(format!("no agent called {n}")),
             (true, None) => self.chat.info("no agents"),
             _ => self.chat.info(format!("{} → {} (from the next request)", changed.join(", "), model.as_deref().unwrap_or("the chat's model"))),
         }
+    }
+
+    /// Put an agent on the next reasoning level its model supports. Applies from
+    /// its next request; the Team view shows the level, so only a model without
+    /// any levels gets a note.
+    fn cycle_agent_reasoning(&mut self, i: usize) {
+        let t = &self.config.targets[self.agent_target(&self.agents[i])];
+        let a = &mut self.agents[i];
+        let next = t.traits.next_level(a.reasoning.as_deref()).map(str::to_string);
+        if next.is_none() && a.reasoning.is_none() {
+            return a.chat.info(format!("{}'s reasoning level can't be set", t.name));
+        }
+        a.reasoning = next;
+    }
+
+    /// Say in an agent's transcript when its model lacks its reasoning level.
+    fn note_reasoning(&mut self, i: usize) {
+        let t = &self.config.targets[self.agent_target(&self.agents[i])];
+        let a = &mut self.agents[i];
+        if let Some(why) = a.reasoning.as_ref().and_then(|level| t.traits.unsupported(&t.name, level)) {
+            a.chat.info(format!("{why}; using its default"));
+        }
+    }
+
+    /// The prompts `gauntlet.prompts.adapt` adds for an agent's model.
+    fn agent_adaptation(&mut self, i: usize) -> Option<String> {
+        let a = &self.agents[i];
+        let (target, level, mode) = (self.agent_target(a), a.reasoning.clone(), format!("{:?}", a.mode).to_lowercase());
+        self.adaptation(target, level.as_deref(), Some(&mode), true, &[])
     }
 
     fn agent_index(&self, name: &str) -> Option<usize> {
@@ -175,14 +240,29 @@ impl App {
         if let Some(m) = spec.model.as_ref().filter(|m| !self.config.targets.iter().any(|t| t.name == **m)) {
             return self.chat.info(format!("can't spawn {}: no model called {m} (see /models)", spec.name));
         }
-        let mut workspace = Workspace::new(main.root.clone(), main.bash.clone());
-        workspace.set_overlay(main.overlay.clone());
+        let workspace = match &spec.place {
+            None => {
+                let mut workspace = Workspace::new(main.root.clone(), main.bash.clone());
+                workspace.set_overlay(main.overlay.clone());
+                workspace
+            }
+            Some(place) => match self.place_workspace(place) {
+                Ok(workspace) => workspace,
+                Err(e) => return self.chat.info(format!("can't spawn {}: {e}", spec.name)),
+            },
+        };
         let mut chat = Chat::default();
         let mode = if spec.mode == Mode::Plan { "plan (read-only)" } else { "auto (no approvals)" };
         let on = spec.model.as_deref().unwrap_or("the chat's model");
         let reasoning = spec.reasoning.as_deref().map(|r| format!(" · reasoning {r}")).unwrap_or_default();
         chat.info(format!("agent {} · {mode} · {on}{reasoning} · in {}", spec.name, workspace.root.display()));
+        let usage_before = self.usage.agent(&spec.name);
+        let placed = spec.place.is_some();
         self.agents.push(BackgroundAgent {
+            placed,
+            max_tokens: spec.max_tokens,
+            env: spec.place.map(|p| p.env).unwrap_or_default(),
+            usage_before,
             name: spec.name,
             model: spec.model,
             reasoning: spec.reasoning,
@@ -198,9 +278,78 @@ impl App {
             state: AgentState::Idle,
             compact_retry: false,
         });
+        let i = self.agents.len() - 1;
+        self.note_reasoning(i);
         if !spec.prompt.is_empty() {
-            let i = self.agents.len() - 1;
             self.agent_send(i, spec.prompt);
+        }
+    }
+
+    /// The workspace of a module's own directory.
+    fn place_workspace(&self, place: &modules::Place) -> Result<Workspace, String> {
+        let agent = self.config.agent.as_ref().ok_or("there's no agent (gauntlet.agent)")?;
+        let real = |p: &PathBuf| p.canonicalize().map_err(|e| format!("{}: {e}", p.display()));
+        let root = real(&place.root)?;
+        let writable = place.writable.iter().map(real).collect::<Result<Vec<_>, _>>()?;
+        let bash = agent.bash_policy_at(&root, &writable, place.confined);
+        Ok(Workspace::new(root, bash))
+    }
+
+    /// `app.bash`: run it on its own thread; `module_report` gets the result.
+    pub(super) fn start_module_bash(&mut self, spec: modules::BashSpec) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let done_tx = self.report_tx.clone();
+        let spawned = self.place_workspace(&spec.place).and_then(|w| {
+            let command = agent::with_env(&spec.command, &spec.place.env);
+            agent::spawn_bash(&command, &w.bash, &w.root, Duration::from_secs(spec.timeout), |_| {}, move |result| {
+                let _ = done_tx.send(Report::ToolDone(id, result));
+            })
+        });
+        match spawned {
+            Ok(handle) => {
+                self.module_bash.insert(id, (handle, spec));
+            }
+            Err(e) => self.finish_module_bash(&spec, &format!("error: {e}")),
+        }
+    }
+
+    /// Take a report about a module's command; any other comes back.
+    pub(super) fn module_report(&mut self, report: Report) -> Option<Report> {
+        match report {
+            Report::ToolOutput(id, _) if self.module_bash.contains_key(&id) => None,
+            Report::ToolDone(id, result) if self.module_bash.contains_key(&id) => {
+                let (_, spec) = self.module_bash.remove(&id)?;
+                self.finish_module_bash(&spec, &result);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
+    fn finish_module_bash(&mut self, spec: &modules::BashSpec, result: &str) {
+        if let Err(e) = spec.finish(result) {
+            self.chat.info(format!("app.bash: {e}"));
+        }
+    }
+
+    /// `app.every`: call the timers that are due.
+    pub(super) fn run_timers(&mut self) {
+        let now = Instant::now();
+        if self.timers.iter().all(|(due, _)| *due > now) {
+            return;
+        }
+        let ctx = self.module_context();
+        for (due, timer) in std::mem::take(&mut self.timers) {
+            if due > now {
+                self.timers.push((due, timer));
+                continue;
+            }
+            match timer.tick(&ctx) {
+                Ok(true) => self.timers.push((Instant::now() + Duration::from_secs(timer.seconds), timer)),
+                Ok(false) => {}
+                Err(e) => self.chat.info(format!("a module's timer failed and was stopped: {e}")),
+            }
         }
     }
 
@@ -319,9 +468,11 @@ impl App {
 
     fn agent_send_now(&mut self, i: usize, text: String) {
         let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let adaptation = self.agent_adaptation(i);
         let a = &mut self.agents[i];
-        let extras = a.extras();
-        let request = a.chat.begin(text, &model, &self.config.chat, extras);
+        let extras = a.extras(adaptation);
+        let mut request = a.chat.begin(text, &model, &self.config.chat, extras);
+        request.max_tokens = a.max_tokens.unwrap_or(request.max_tokens);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
     }
@@ -337,9 +488,11 @@ impl App {
 
     fn agent_next_now(&mut self, i: usize) {
         let model = self.config.targets[self.agent_target(&self.agents[i])].name.clone();
+        let adaptation = self.agent_adaptation(i);
         let a = &mut self.agents[i];
-        let extras = a.extras();
-        let request = a.chat.next(&model, &self.config.chat, extras);
+        let extras = a.extras(adaptation);
+        let mut request = a.chat.next(&model, &self.config.chat, extras);
+        request.max_tokens = a.max_tokens.unwrap_or(request.max_tokens);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
     }
@@ -396,9 +549,7 @@ impl App {
     fn queue_agent_job(&mut self, i: usize, mut request: Request) -> u64 {
         let (name, index) = (self.agents[i].name.clone(), self.agent_target(&self.agents[i]));
         let target = &self.config.targets[index];
-        if let Some(level) = &self.agents[i].reasoning {
-            request.extra = Some(client::reasoning_extra(level, client::has_props(&target.server, &target.access)));
-        }
+        request.extra = self.agents[i].reasoning.as_ref().and_then(|level| target.traits.reasoning_fields(level));
         let affinity = format!("agent:{name}");
         let id = self.next_id;
         self.next_id += 1;
@@ -571,7 +722,7 @@ impl App {
                     let a = &mut self.agents[i];
                     let (out_tx, done_tx) = (self.report_tx.clone(), self.report_tx.clone());
                     let spawned = agent::spawn_bash(
-                        &command,
+                        &agent::with_env(&command, &a.env),
                         &a.workspace.bash,
                         &a.workspace.root,
                         timeout,
@@ -636,6 +787,7 @@ impl App {
             }
             KeyCode::Char('r') if self.agent_sel < count => self.resume_agent(self.agent_sel),
             KeyCode::Char('b') => self.board_size = self.board_size.next(),
+            KeyCode::Char('e') if !ctrl && self.agent_sel < count => self.cycle_agent_reasoning(self.agent_sel),
             // `/` (as in /model) or m: pick the selected agent's model.
             KeyCode::Char('/') | KeyCode::Char('m') => {
                 if let Some(name) = self.agents.get(self.agent_sel).map(|a| a.name.clone()) {
@@ -683,9 +835,10 @@ impl App {
                 let marker = if n == self.agent_sel { "▶ " } else { "  " };
                 let mut spans = vec![Span::raw(marker), Span::styled(format!("{icon} "), style), Span::raw(a.name.clone()).bold()];
                 spans.push(format!("  {}", a.status()).dark_gray());
-                spans.push(format!(" · {}", self.config.targets[self.agent_target(a)].name).dark_gray());
+                let target = &self.config.targets[self.agent_target(a)];
+                spans.push(format!(" · {}", target.name).dark_gray());
                 if let Some(level) = &a.reasoning {
-                    spans.push(format!(" · {level}").dark_gray());
+                    spans.push(format!(" · {}", target.traits.level_label(level)).dark_gray());
                 }
                 if !a.inbox.is_empty() {
                     spans.push(format!(" ✉{}", a.inbox.len()).yellow());
@@ -710,7 +863,9 @@ impl App {
         frame.render_widget(Paragraph::new(rows), inner);
 
         let model = self.agents.get(self.agent_sel).map_or(self.target, |a| self.agent_target(a));
-        let model = self.config.targets[model].name.clone();
+        let target = &self.config.targets[model];
+        let level = self.agents.get(self.agent_sel).and_then(|a| a.reasoning.as_deref()).map_or("default".to_string(), |l| target.traits.level_label(l));
+        let model = target.name.clone();
         let show_reasoning = self.show_reasoning;
         match (detail, self.agents.get_mut(self.agent_sel)) {
             (None, _) => {}
@@ -719,7 +874,7 @@ impl App {
                 detail,
             ),
             (Some(detail), Some(a)) => {
-                let block = Block::bordered().title(Line::from(vec![format!(" {} ", a.name).bold(), format!("{} ", a.status()).dark_gray(), format!("· {model} ").dark_gray()]));
+                let block = Block::bordered().title(Line::from(vec![format!(" {} ", a.name).bold(), format!("{} ", a.status()).dark_gray(), format!("· {model} · reasoning {level} ").dark_gray()]));
                 let inner = block.inner(detail);
                 frame.render_widget(block, detail);
                 let ctx = chat::Ctx {
@@ -735,9 +890,9 @@ impl App {
                 a.chat.draw_transcript(frame, inner, &ctx);
             }
         }
-        let mut keys = vec![("esc", "chat"), ("j/k", "agent"), ("/", "model"), ("pgup/pgdn", "scroll"), ("x", "stop"), ("r", "resume"), ("ctrl+t", "tasks"), ("q", "quit")];
+        let mut keys = vec![("esc", "chat"), ("j/k", "agent"), ("/", "model"), ("e", "effort"), ("pgup/pgdn", "scroll"), ("x", "stop"), ("r", "resume"), ("ctrl+t", "tasks"), ("q", "quit")];
         if self.board.is_some() {
-            keys.insert(3, ("b", self.board_size.key_label()));
+            keys.insert(4, ("b", self.board_size.key_label()));
         }
         let spans: Vec<Span> = keys.iter().flat_map(|(k, v)| [format!(" {k} ").black().on_cyan(), format!(" {v} ").into()]).collect();
         frame.render_widget(Line::from(spans), footer);

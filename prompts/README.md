@@ -53,6 +53,12 @@ picks prompts from here for every prompt you send:
   thinking off and a grammar, so it can only answer with a name. It's about
   1.2 s per decision on the local model, and it's the default.
 
+The base prompt follows the model's `tier` in `gauntlet.models`: `agent-small-model`
+for small, `agent-default` for large. `prompts.adapt` in `init.lua` then adds
+prompts for the model, on every request and for background agents too:
+`no-thinking` when it doesn't think at the current reasoning level, and
+`agent-small-model` for agents on a small tier (their role text comes from a module).
+
 `/prompt` shows the pick, `/prompt a+b` pins one, and `/prompt auto` undoes
 the pin. To change what gets picked, edit `select.lua`. Its cases are tested
 in `src/tui/profile.rs`, so run `cargo test profile` after changing it. A new
@@ -72,6 +78,7 @@ qwen4-35b-a3b, and the rules alone get 30. Re-measure after editing
 |---|---|---|
 | `agent-default` | Everyday coding: locate → read → minimal change → verify → short report. Bans unverified "tests pass" claims and described-but-not-run commands. | manual or auto |
 | `agent-small-model` | Local or quantized models that wander: hard caps on reads, one change per call, build between changes, stop after 3 failures. | manual or auto |
+| `no-thinking` | Models that don't think (or have it turned off): a sentence or two of reasoning before the first change and after a failure. Added by `prompts.adapt`. | manual or auto |
 | `pair-programmer` | Manual mode: one-line rationale before each call so approvals are quick; treats a denial as "pick another step". | manual |
 | `planner` | Read-only investigation ending in a fixed-format plan (goal, findings, steps, verification, risks) under 40 lines. | plan |
 | `reviewer` | Reviewing a diff: real bugs only, `path:line` + how it fails + smallest fix, severity order, one-line verdict. | plan |
@@ -119,8 +126,9 @@ qwen4-35b-a3b, and the rules alone get 30. Re-measure after editing
    the `expect` can be strict, and the bench tells you whether the prompt works.
 7. **Tie claims to evidence.** "Unless the output in this conversation shows
    it" is the single most effective line against invented test results.
-8. **Don't ask for visible step-by-step reasoning.** Thinking models already
+8. **Don't ask thinking models for visible step-by-step reasoning.** They already
    reason in `reasoning_content`, and a second pass in the reply wastes tokens.
+   Models that don't think get `no-thinking`, which asks for a sentence or two.
    For a non-thinking judge, put a `reasons` field before `score` instead
    (that's why `judge` orders its JSON that way).
 9. **No environment or project facts.** The harness adds the date and OS;
@@ -150,6 +158,12 @@ The bare variant gets the task in the user message (including the output shape
 for the judge), so the difference is what the system prompt adds: format
 discipline, faithfulness, correct judgement. Add `gauntlet.models` to compare
 models and raise `gauntlet.runs` to reduce noise.
+
+`bench-agent.lua` does the same for the agent prompts: small coding jobs with
+in-memory tools, run with each base prompt, with and without `no-thinking`, on a
+model with thinking on and off. Use it to choose a model's `tier`. It hasn't been
+run on a real model yet, so `no-thinking` and the small tiers in `gauntlet.lua`
+are untested guesses.
 
 Baseline on qwen4-35b-a3b (3 runs each, 2026-12-11): every bare JSON and label
 case failed on format alone (fenced JSON followed by notes, `**bug**` followed

@@ -38,7 +38,7 @@ impl App {
         if let Some(w) = &mut self.workspace {
             w.set_overlay(overlay.clone());
         }
-        for agent in &mut self.agents {
+        for agent in self.agents.iter_mut().filter(|a| !a.placed) {
             agent.workspace.set_overlay(overlay.clone());
         }
         self.refresh_pending();

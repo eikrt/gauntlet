@@ -71,8 +71,84 @@ pub enum Action {
     Progress(Option<Progress>),
     /// Show a form of number fields; submitting it calls the module back.
     Form(Box<FormSpec>),
+    /// Write an agent's conversation to a file, as JSON.
+    SaveAgent(String, PathBuf),
+    /// Run a command in the agent's sandbox and call back with its result.
+    Bash(Box<BashSpec>),
+    /// Call a function every few seconds until it returns false.
+    Every(Box<TimerSpec>),
     /// You approved a module's needs (from its placeholder's form): (file, hash, needs).
     ApproveModule(PathBuf, String, Vec<String>),
+}
+
+/// A directory of its own for an agent or a command, instead of the chat's
+/// root (`root`, `writable`, `env` and `reads` in `app.spawn` and `app.bash`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    pub root: PathBuf,
+    /// More directories bash may write to.
+    pub writable: Vec<PathBuf>,
+    /// Environment variables for bash commands.
+    pub env: Vec<(String, String)>,
+    /// `reads = "project"` for this place, whatever the config says.
+    pub confined: bool,
+}
+
+/// `app.bash(command, { root, ..., timeout?, done = function(result) end })`
+#[derive(Debug, Clone)]
+pub struct BashSpec {
+    pub command: String,
+    pub place: Place,
+    /// Seconds.
+    pub timeout: u64,
+    done: Function,
+    /// Keeps `done`'s Lua instance alive across config reloads.
+    lua: Lua,
+}
+
+impl PartialEq for BashSpec {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.command, &self.place, self.timeout) == (&other.command, &other.place, other.timeout)
+    }
+}
+
+impl BashSpec {
+    /// Give `done` the result ("exit code N" and the output).
+    pub fn finish(&self, result: &str) -> Result<(), String> {
+        let _alive = &self.lua;
+        self.done.call::<()>(result).map_err(|e| lua_error(&e))
+    }
+}
+
+/// `app.every(seconds, function(app) end)`
+#[derive(Debug, Clone)]
+pub struct TimerSpec {
+    pub seconds: u64,
+    run: Function,
+    /// The permissions of the module that started it.
+    needs: Vec<String>,
+    lua: Lua,
+}
+
+impl PartialEq for TimerSpec {
+    fn eq(&self, other: &Self) -> bool {
+        (self.seconds, &self.needs) == (other.seconds, &other.needs)
+    }
+}
+
+impl TimerSpec {
+    /// Call it with a fresh `app`; false when it's done. What it queues is
+    /// picked up by the event loop.
+    pub fn tick(&self, ctx: &Context) -> Result<bool, String> {
+        let app = context_table(&self.lua, ctx, &self.needs).map_err(|e| lua_error(&e))?;
+        let more: Value = self.run.call(app).map_err(|e| lua_error(&e))?;
+        Ok(more != Value::Boolean(false))
+    }
+}
+
+/// The first line of a Lua error (the rest is a traceback).
+fn lua_error(e: &mlua::Error) -> String {
+    e.to_string().lines().next().unwrap_or("").trim_start_matches("runtime error: ").to_string()
 }
 
 /// A form a module shows with `app.form`: number fields the user adjusts,
@@ -98,6 +174,8 @@ pub struct FormField {
     pub hint: String,
     /// A choice field's options (empty for a number field).
     pub choices: Vec<String>,
+    /// Only shown (and submitted) while the named choice field has this option.
+    pub when: Option<(String, String)>,
 }
 
 impl FormField {
@@ -117,11 +195,16 @@ impl PartialEq for FormSpec {
 }
 
 impl FormSpec {
+    /// Whether field `i` applies, given the others' current values (`when`).
+    pub fn visible(&self, i: usize) -> bool {
+        self.fields[i].when.as_ref().is_none_or(|(name, value)| self.fields.iter().any(|f| f.name == *name && f.shown() == *value))
+    }
+
     /// Call the module's `submit` with the current values. Actions it queues
     /// are picked up by the event loop like a tool handler's.
     pub fn submit(&self) -> Result<(), String> {
         let values = self.lua.create_table().map_err(|e| e.to_string())?;
-        for f in &self.fields {
+        for f in self.fields.iter().enumerate().filter(|(i, _)| self.visible(*i)).map(|(_, f)| f) {
             let set = if f.choices.is_empty() { values.set(f.name.as_str(), f.value) } else { values.set(f.name.as_str(), f.shown()) };
             set.map_err(|e| e.to_string())?;
         }
@@ -130,7 +213,8 @@ impl FormSpec {
 }
 
 /// `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } |
-/// { name, choices = { ... }, value? (a choice), label?, hint? } }, submit = function(values) end }`
+/// { name, choices = { ... }, value? (a choice), label?, hint? } }, submit = function(values) end }`.
+/// `when = { <choice field> = <option> }` hides a field unless that option is chosen.
 fn form_spec(lua: &Lua, spec: Table) -> mlua::Result<Action> {
     let err = |msg: &str| mlua::Error::runtime(format!("app.form: {msg}"));
     let submit: Function = spec.get("submit").map_err(|_| err("needs a `submit` function"))?;
@@ -141,17 +225,18 @@ fn form_spec(lua: &Lua, spec: Table) -> mlua::Result<Action> {
         let label = f.get::<Option<String>>("label")?.unwrap_or_else(|| name.clone());
         let hint = f.get::<Option<String>>("hint")?.unwrap_or_default();
         let choices = f.get::<Option<Vec<String>>>("choices")?.unwrap_or_default();
+        let when = f.get::<Option<Table>>("when")?.map(|w| w.pairs::<String, String>().next().unwrap_or_else(|| Err(err("`when` is { <field> = <option> }")))).transpose()?;
         if !choices.is_empty() {
             // A choice: the value is the option's index (the first if not given or unknown).
             let value = f.get::<Option<String>>("value")?.and_then(|v| choices.iter().position(|c| *c == v)).unwrap_or(0) as i64;
             let max = choices.len() as i64 - 1;
-            fields.push(FormField { name, label, value, min: 0, max, hint, choices });
+            fields.push(FormField { name, label, value, min: 0, max, hint, choices, when });
             continue;
         }
         let min = f.get::<Option<i64>>("min")?.unwrap_or(0);
         let max = f.get::<Option<i64>>("max")?.unwrap_or(99).max(min);
         let value = f.get::<Option<i64>>("value")?.unwrap_or(min).clamp(min, max);
-        fields.push(FormField { name, label, value, min, max, hint, choices });
+        fields.push(FormField { name, label, value, min, max, hint, choices, when });
     }
     if fields.is_empty() {
         return Err(err("needs at least one field"));
@@ -198,6 +283,11 @@ pub struct SpawnSpec {
     pub mode: Mode,
     /// Requests per prompt; `None` uses `gauntlet.chat.max_turns`.
     pub max_turns: Option<u32>,
+    /// Longest reply in tokens, thinking included; `None` uses
+    /// `gauntlet.chat.max_tokens`.
+    pub max_tokens: Option<u32>,
+    /// Its own directory; `None`: the chat's root and sandbox.
+    pub place: Option<Place>,
     /// The Lua instance its handlers live in, kept alive for them (a config
     /// reload replaces the app's).
     pub lua: Lua,
@@ -205,18 +295,39 @@ pub struct SpawnSpec {
 
 impl PartialEq for SpawnSpec {
     fn eq(&self, other: &Self) -> bool {
-        (&self.name, &self.prompt, &self.system, &self.model, &self.reasoning, self.mode, self.max_turns)
-            == (&other.name, &other.prompt, &other.system, &other.model, &other.reasoning, other.mode, other.max_turns)
+        (&self.name, &self.prompt, &self.system, &self.model, &self.reasoning, self.mode, self.max_turns, self.max_tokens, &self.place)
+            == (&other.name, &other.prompt, &other.system, &other.model, &other.reasoning, other.mode, other.max_turns, other.max_tokens, &other.place)
     }
 }
 
 /// A background agent as module code sees it (`app.agents`).
+#[derive(Default)]
 pub struct AgentInfo {
     pub name: String,
     /// idle, working, stopped or failed.
     pub status: String,
     /// The model it runs on (a `gauntlet.models` name).
     pub model: String,
+    pub usage: AgentUsage,
+    /// Why its last request failed, if it did.
+    pub error: Option<String>,
+    /// Its last reply hit the token limit (so it may have been about to go on).
+    pub cut: bool,
+    /// Its last reply had neither text nor tool calls (only thinking, or nothing).
+    pub silent: bool,
+}
+
+/// What an agent has used since it was spawned (`app.agents[i].usage`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AgentUsage {
+    pub requests: u64,
+    pub failed: u64,
+    pub prompt: u64,
+    pub completion: u64,
+    /// USD, for requests on models with a `price`.
+    pub cost: f64,
+    /// Requests on models without one.
+    pub unpriced: u64,
 }
 
 /// The app's state as a command sees it.
@@ -461,6 +572,17 @@ fn context_table(lua: &Lua, ctx: &Context, needs: &[String]) -> mlua::Result<Tab
         t.set("name", a.name.as_str())?;
         t.set("status", a.status.as_str())?;
         t.set("model", a.model.as_str())?;
+        t.set("error", a.error.as_deref())?;
+        t.set("cut", a.cut)?;
+        t.set("silent", a.silent)?;
+        let u = lua.create_table()?;
+        u.set("requests", a.usage.requests)?;
+        u.set("failed", a.usage.failed)?;
+        u.set("prompt", a.usage.prompt)?;
+        u.set("completion", a.usage.completion)?;
+        u.set("cost", a.usage.cost)?;
+        u.set("unpriced", a.usage.unpriced)?;
+        t.set("usage", u)?;
         agents.push(t)?;
     }
     app.set("agents", agents)?;
@@ -495,7 +617,44 @@ fn context_table(lua: &Lua, ctx: &Context, needs: &[String]) -> mlua::Result<Tab
             })?,
         )?;
     }
-    app.set("spawn", queue(|lua, v, opts| spawn_spec(lua, text_of(v, "spawn")?, opts))?)?;
+    let workspace = needs.iter().any(|n| n == "workspace");
+    app.set(
+        "spawn",
+        lua.create_function(move |lua, (name, opts): (Value, Option<Table>)| {
+            push(spawn_spec(lua, text_of(name, "spawn")?, opts, workspace)?);
+            Ok(())
+        })?,
+    )?;
+    app.set(
+        "bash",
+        lua.create_function(move |lua, (command, opts): (String, Table)| {
+            let err = |msg: &str| mlua::Error::runtime(format!("app.bash: {msg}"));
+            let place = place(&opts, workspace, "app.bash")?.ok_or_else(|| err("needs `root`, the directory to run in"))?;
+            let done: Function = opts.get("done").map_err(|_| err("needs `done`, a function(result)"))?;
+            let timeout = opts.get::<Option<u64>>("timeout")?.unwrap_or(120).max(1);
+            push(Action::Bash(Box::new(BashSpec { command, place, timeout, done, lua: lua.clone() })));
+            Ok(())
+        })?,
+    )?;
+    let files = needs.iter().any(|n| n == "files");
+    app.set(
+        "save_agent",
+        lua.create_function(move |_, (name, path): (String, String)| {
+            if !files {
+                return Err(mlua::Error::runtime("app.save_agent needs `--! needs: files` (and your approval)"));
+            }
+            push(Action::SaveAgent(name, PathBuf::from(path)));
+            Ok(())
+        })?,
+    )?;
+    let timer_needs = needs.to_vec();
+    app.set(
+        "every",
+        lua.create_function(move |lua, (seconds, run): (u64, Function)| {
+            push(Action::Every(Box::new(TimerSpec { seconds: seconds.max(1), run, needs: timer_needs.clone(), lua: lua.clone() })));
+            Ok(())
+        })?,
+    )?;
     app.set("stop", queue(|_, v, _| Ok(Action::Stop(if v.is_nil() { None } else { Some(text_of(v, "stop")?) })))?)?;
     app.set("resume", queue(|_, v, _| Ok(Action::Resume(if v.is_nil() { None } else { Some(text_of(v, "resume")?) })))?)?;
     app.set("dismiss", queue(|_, _, _| Ok(Action::Dismiss))?)?;
@@ -517,8 +676,41 @@ fn context_table(lua: &Lua, ctx: &Context, needs: &[String]) -> mlua::Result<Tab
     Ok(app)
 }
 
-/// `app.spawn(name, { prompt?, system?, tools?, mode? ("auto" | "plan"), model?, reasoning?, max_turns? })`
-fn spawn_spec(lua: &Lua, name: String, opts: Option<Table>) -> mlua::Result<Action> {
+/// `root`, `writable`, `env` and `reads` of `app.spawn` and `app.bash`: `None`
+/// without `root`. `allowed`: the module has the `workspace` permission.
+fn place(opts: &Table, allowed: bool, what: &str) -> mlua::Result<Option<Place>> {
+    let err = |msg: String| mlua::Error::runtime(format!("{what}: {msg}"));
+    let Some(root) = opts.get::<Option<String>>("root")? else {
+        for key in ["writable", "env", "reads"] {
+            if !opts.get::<Value>(key)?.is_nil() {
+                return Err(err(format!("`{key}` needs `root`")));
+            }
+        }
+        return Ok(None);
+    };
+    if !allowed {
+        return Err(err("`root` needs `--! needs: workspace` (and your approval)".into()));
+    }
+    let writable = opts.get::<Option<Vec<String>>>("writable")?.unwrap_or_default().into_iter().map(PathBuf::from).collect();
+    let mut env: Vec<(String, String)> = Vec::new();
+    for pair in opts.get::<Option<Table>>("env")?.iter().flat_map(|t| t.pairs::<String, String>()) {
+        let (name, value) = pair?;
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(err(format!("bad variable name '{name}' in `env`")));
+        }
+        env.push((name, value));
+    }
+    env.sort();
+    let confined = match opts.get::<Option<String>>("reads")?.as_deref() {
+        None => false,
+        Some("project") => true,
+        Some(_) => return Err(err("`reads` can only be \"project\"".into())),
+    };
+    Ok(Some(Place { root: PathBuf::from(root), writable, env, confined }))
+}
+
+/// `app.spawn(name, { prompt?, system?, tools?, mode? ("auto" | "plan"), model?, reasoning?, max_turns?, max_tokens?, root?, writable?, env?, reads? })`
+fn spawn_spec(lua: &Lua, name: String, opts: Option<Table>, workspace: bool) -> mlua::Result<Action> {
     let err = |msg: &str| mlua::Error::runtime(format!("app.spawn(\"{name}\"): {msg}"));
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(err("names are letters, digits, - and _"));
@@ -535,13 +727,15 @@ fn spawn_spec(lua: &Lua, name: String, opts: Option<Table>) -> mlua::Result<Acti
         Some(_) => return Err(err("mode must be \"auto\" or \"plan\"")),
     };
     let max_turns = opts.get::<Option<u32>>("max_turns")?.map(|n| n.max(1));
+    let max_tokens = opts.get::<Option<u32>>("max_tokens")?.map(|n| n.max(1));
     let model: Option<String> = opts.get("model")?;
     // "default" (or nil) leaves the server's own setting.
     let reasoning = match opts.get::<Option<String>>("reasoning")? {
         None => None,
         Some(r) => crate::client::reasoning_level(&r).map_err(|e| err(&e))?,
     };
-    Ok(Action::Spawn(Box::new(SpawnSpec { name, prompt, system, tools, schemas, model, reasoning, mode, max_turns, lua: lua.clone() })))
+    let place = place(&opts, workspace, &format!("app.spawn(\"{name}\")"))?;
+    Ok(Action::Spawn(Box::new(SpawnSpec { name, prompt, system, tools, schemas, model, reasoning, mode, max_turns, max_tokens, place, lua: lua.clone() })))
 }
 
 fn text_of(v: Value, what: &str) -> mlua::Result<String> {
@@ -729,7 +923,7 @@ mod tests {
 
         // The lead can talk to them, and read the mailbox.
         let mut c = ctx(&dir);
-        c.agents = names.iter().map(|n| AgentInfo { name: n.to_string(), status: "idle".into(), model: "local".into() }).collect();
+        c.agents = names.iter().map(|n| AgentInfo { name: n.to_string(), status: "idle".into(), model: "local".into(), ..Default::default() }).collect();
         let actions = run(&cfg, "team", "say step3 please hurry", &c);
         assert!(matches!(&actions[..], [Action::Wake(to, _), Action::Info(m)] if to == "step3" && m == "sent to step3"), "{actions:?}");
         let actions = run(&cfg, "team", "mail tests", &c);
@@ -764,6 +958,54 @@ mod tests {
         assert_eq!(specs.len(), 5);
         assert!(specs[0].system.contains("Goal: not given yet: architect asks \"user\" what to build"), "{}", specs[0].system);
         assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("/team say architect <goal>")));
+    }
+
+    #[test]
+    fn team_pair_layout_is_a_senior_who_plans_and_a_junior_who_codes() {
+        let dir = setup("team-pair", "gauntlet.agent = true", &[("team.lua", include_str!("../modules/team.lua"))]);
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        let specs = |actions: &[Action]| -> Vec<SpawnSpec> {
+            actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((**s).clone()) } else { None }).collect()
+        };
+
+        // The same form, with the layout picked; only the pair's fields apply.
+        take_actions();
+        let actions = run(&cfg, "team", "pair Add a flag", &ctx(&dir));
+        let [Action::Form(form)] = &actions[..] else { panic!("{actions:?}") };
+        let shown: Vec<&str> = form.fields.iter().enumerate().filter(|(i, _)| form.visible(*i)).map(|(_, f)| f.name.as_str()).collect();
+        assert_eq!((form.fields[0].shown().as_str(), shown), ("pair", vec!["layout", "senior", "junior"]));
+
+        let actions = start_team(&cfg, "pair Add a flag", &ctx(&dir), &[]);
+        let team = specs(&actions);
+        let [senior, junior] = &team[..] else { panic!("{actions:?}") };
+        assert_eq!((senior.name.as_str(), junior.name.as_str()), ("senior", "junior"));
+        // Senior thinks, junior doesn't; only senior starts.
+        assert_eq!((senior.reasoning.as_deref(), junior.reasoning.as_deref()), (Some("high"), Some("off")));
+        assert!(senior.prompt.starts_with("Begin your part (step 1): Own the design") && junior.prompt.is_empty());
+        assert!(junior.system.contains("You begin when senior emails you"), "{}", junior.system);
+        // Each gets the pair's way of working and only its own rules; nothing of the scrum team.
+        for s in &team {
+            assert!(s.system.contains("Goal: Add a flag\n1. [senior]") && s.system.contains("You work as a pair, in a loop"), "{}", s.system);
+            assert!(!s.system.contains("Work only on your part") && !s.system.contains("board"), "{}", s.system);
+            assert!(s.tools.iter().all(|t| t.name != "read_board"));
+        }
+        assert!(senior.system.contains("How to work as senior") && !senior.system.contains("How to work as junior"));
+        assert!(junior.system.contains("How to work as junior") && !junior.system.contains("How to work as senior"));
+        assert!(actions.contains(&Action::Board(None)));
+
+        // Cycling the form's layout starts the other team, whatever was typed; without a goal its first role asks.
+        let names = |actions: &[Action]| specs(actions).iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&start_team(&cfg, "scrum x", &ctx(&dir), &[("layout", 1), ("junior", 2)])), ["senior", "junior-1", "junior-2"]);
+        assert_eq!(names(&start_team(&cfg, "pair x", &ctx(&dir), &[("layout", 0)])).len(), 5);
+        let actions = start_team(&cfg, "", &ctx(&dir), &[("layout", 1)]);
+        assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("/team say senior <goal>")), "{actions:?}");
+
+        // gauntlet.team_layout is what a bare /team starts at; team_reasoning beats the layout's levels.
+        let config = "gauntlet.agent = true\ngauntlet.team_layout = \"pair\"\ngauntlet.team_reasoning = { senior = \"default\", junior = \"low\" }";
+        let dir = setup("team-pair-default", config, &[("team.lua", include_str!("../modules/team.lua"))]);
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        let levels: Vec<_> = specs(&start_team(&cfg, "", &ctx(&dir), &[])).iter().map(|s| (s.name.clone(), s.reasoning.clone())).collect();
+        assert_eq!(levels, [("senior".to_string(), None), ("junior".to_string(), Some("low".to_string()))]);
     }
 
     #[test]
@@ -802,7 +1044,7 @@ mod tests {
 
         // /team model switches a running agent, everyone, or back to the chat's model.
         let mut c = ctx(&dir);
-        c.agents = vec![AgentInfo { name: "tester".into(), status: "idle".into(), model: "sonnet-5".into() }];
+        c.agents = vec![AgentInfo { name: "tester".into(), status: "idle".into(), model: "sonnet-5".into(), ..Default::default() }];
         assert_eq!(run(&cfg, "team", "model tester opus-5", &c), [Action::Model(Some("tester".into()), Some("opus-5".into()))]);
         assert_eq!(run(&cfg, "team", "model all chat", &c), [Action::Model(None, None)]);
         assert_eq!(run(&cfg, "team", "resume tester", &c), [Action::Resume(Some("tester".into()))]);
@@ -875,7 +1117,7 @@ mod tests {
 
         // The user sees it too, with counts in /team; /team clear archives it.
         let mut c = ctx(&dir);
-        c.agents = vec![AgentInfo { name: "scrummaster".into(), status: "idle".into(), model: "local".into() }];
+        c.agents = vec![AgentInfo { name: "scrummaster".into(), status: "idle".into(), model: "local".into(), ..Default::default() }];
         assert!(matches!(&run(&cfg, "team", "board", &c)[..], [Action::Info(m)] if m.contains("#2 [tester] Test it")));
         assert!(matches!(&run(&cfg, "team", "", &c)[..], [Action::Info(m)] if m.contains("board: 0 todo · 0 inprogress · 1 blocked · 1 done · 5/7 points")));
         let cleared = run(&cfg, "team", "clear", &c);
@@ -891,13 +1133,13 @@ mod tests {
         let dir = setup("team-counts", config, &[("team.lua", include_str!("../modules/team.lua"))]);
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
 
-        // The form: one field per role, with the config's defaults and limits.
+        // The form: the layout, and one field per role with the config's defaults and limits.
         let actions = run(&cfg, "team", "default Add a flag", &ctx(&dir));
         let [Action::Form(form)] = &actions[..] else { panic!("{actions:?}") };
-        let fields: Vec<_> = form.fields.iter().map(|f| (f.name.as_str(), f.value, f.min, f.max)).collect();
+        let fields: Vec<_> = form.fields.iter().enumerate().filter(|(i, _)| form.visible(*i)).map(|(_, f)| (f.name.as_str(), f.value, f.min, f.max)).collect();
         assert_eq!(
             fields,
-            [("architect", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("e2e", 1, 0, 8), ("board", 0, 0, 2)] // board: follow
+            [("layout", 0, 0, 1), ("architect", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("e2e", 1, 0, 8), ("board", 0, 0, 2)] // board: follow
         );
 
         // 4 developers, no scrummaster, no e2e (and a architect count past its max is clamped).
@@ -1004,12 +1246,181 @@ mod tests {
         assert!(actions.iter().any(|a| matches!(a, Action::Spawn(s) if s.name == "e2e" && s.reasoning.as_deref() == Some("low") && s.model.is_none())), "{actions:?}");
     }
 
+    /// `root` and what goes with it need the `workspace` permission.
+    #[test]
+    fn places_need_permission_and_are_checked() {
+        let module = |needs: &str, body: &str| {
+            let dir = setup("place", "gauntlet.agent = true", &[("m.lua", &format!("{needs}\ngauntlet.command(\"m\", {{ run = function(_, app) {body} end }})"))]);
+            let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+            cfg.commands[0].run(&cfg.lua, "", &ctx(&dir))
+        };
+        let spawn = r#"app.spawn("a", { root = "/tmp", writable = { "/w" }, env = { B = "2", A = "it's" }, reads = "project" })"#;
+        let place = Place { root: "/tmp".into(), writable: vec!["/w".into()], env: vec![("A".into(), "it's".into()), ("B".into(), "2".into())], confined: true };
+        let actions = module("--! needs: workspace", spawn).unwrap();
+        assert!(matches!(&actions[..], [Action::Spawn(s)] if s.place.as_ref() == Some(&place)), "{actions:?}");
+        assert!(module("", spawn).unwrap_err().contains("needs: workspace"));
+        assert!(module("", r#"app.bash("ls", { root = "/tmp", done = print })"#).unwrap_err().contains("needs: workspace"));
+        for (opts, why) in [(r#"reads = "project""#, "needs `root`"), (r#"root = "/tmp", env = { ["A=B;x"] = "1" }"#, "bad variable name"), (r#"root = "/tmp", reads = "all""#, "can only be")] {
+            let e = module("--! needs: workspace", &format!(r#"app.spawn("a", {{ {opts} }})"#)).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        // Values reach bash as they are.
+        let script = crate::agent::with_env("printf %s \"$A$B\"", &place.env);
+        assert_eq!(Command::new("bash").args(["-c", &script]).output().unwrap().stdout, b"it's2");
+    }
+
+    /// The shipped `modules/benchmark.lua`, driven like the event loop would:
+    /// a run's agent works, goes idle, the result is checked and recorded.
+    #[test]
+    fn benchmark_module_runs_checks_and_reports() {
+        let def = r#"return { description = "a toy", prompt = "build it", check = "toy.sh", minutes = 1, cost = 2,
+            checks = { { key = "build", points = 30 }, { key = "plays", points = 10 } },
+            variants = { { name = "solo", model = "local" }, { name = "team", model = "local", team = { models = { architect = "opus-5" } } }, { name = "gone", model = "nope" },
+                { name = "pair", model = "local", team = { layout = "pair", models = { architect = "nope" } } } } }"#;
+        let dir = setup(
+            "benchmark",
+            "gauntlet.agent = true\ngauntlet.benchmark_dir = gauntlet.config_dir .. '/out'\ngauntlet.models = { 'local', { model = 'opus-5', price = { input = 1, output = 1 } } }",
+            &[("benchmark.lua", include_str!("../modules/benchmark.lua")), ("team.lua", include_str!("../modules/team.lua"))],
+        );
+        std::fs::create_dir_all(dir.join("benchmark")).unwrap();
+        std::fs::write(dir.join("benchmark/toy.lua"), def).unwrap();
+        std::fs::write(dir.join("benchmark/toy.sh"), "echo @build=1").unwrap();
+        std::fs::write(dir.join("benchmark/evil.lua"), "os.remove('x') return {}").unwrap();
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        take_actions();
+
+        // The form: local variants on, paid ones off, unknown models left out.
+        let actions = run(&cfg, "benchmark", "toy", &ctx(&dir));
+        let [Action::Info(missing), Action::Form(form)] = &actions[..] else { panic!("{actions:?}") };
+        assert!(missing.ends_with("gone"), "{missing}");
+        let shown: Vec<_> = form.fields.iter().map(|f| (f.name.as_str(), f.shown())).collect();
+        // (The pair has no architect, so that model being unknown doesn't matter.)
+        assert_eq!(shown[..3], [("solo", "run".to_string()), ("team", "skip".to_string()), ("pair", "run".to_string())]);
+        // Definitions are data: they can't call anything.
+        let e = cfg.commands.iter().find(|c| c.name == "benchmark").unwrap().run(&cfg.lua, "evil", &ctx(&dir)).unwrap_err();
+        assert!(e.contains("os"), "{e}");
+        take_actions();
+
+        let actions = run(&cfg, "benchmark", "toy solo team", &ctx(&dir));
+        let Some(Action::Every(timer)) = actions.first() else { panic!("{actions:?}") };
+        let mut app = ctx(&dir);
+        let tick = |app: &Context| (timer.tick(app).unwrap(), take_actions());
+        let agent = |status: &str, cost: f64| AgentInfo { name: "solo".into(), status: status.into(), model: "local".into(), usage: AgentUsage { requests: 3, prompt: 1000, completion: 500, cost, ..Default::default() }, ..Default::default() };
+
+        let (_, actions) = tick(&app);
+        let Some(Action::Spawn(spec)) = actions.first() else { panic!("{actions:?}") };
+        let place = spec.place.clone().unwrap();
+        assert!(place.confined && place.root.starts_with(dir.join("out/runs/toy")) && place.root.join(".git").is_dir());
+        assert_eq!((spec.prompt.as_str(), spec.model.as_deref()), ("build it", Some("local")));
+        std::fs::create_dir_all(place.root.join("target")).unwrap();
+
+        assert!(spec.max_tokens.is_some());
+
+        // A reply cut off at the token limit isn't the end: it's told to go on.
+        app.agents = vec![AgentInfo { silent: true, ..agent("idle", 0.0) }];
+        assert!(matches!(&tick(&app).1[..], [Action::Wake(_, m)] if m.contains("was empty")));
+        app.agents = vec![AgentInfo { cut: true, ..agent("idle", 0.0) }];
+        assert!(matches!(&tick(&app).1[..], [Action::Wake(n, _)] if n == "solo"));
+
+        // It ends only after several idle looks in a row.
+        app.agents = vec![agent("working", 0.0)];
+        assert!(tick(&app).1.is_empty());
+        app.agents = vec![agent("idle", 0.0)];
+        for _ in 0..3 {
+            assert!(tick(&app).1.is_empty());
+        }
+        let (_, actions) = tick(&app);
+        let Some(Action::Bash(check)) = actions.iter().find(|a| matches!(a, Action::Bash(_))) else { panic!("{actions:?}") };
+        assert!(matches!(&actions[0], Action::SaveAgent(n, p) if n == "solo" && p.starts_with(dir.join("out/runs/toy"))), "{actions:?}");
+        assert!(actions.contains(&Action::Dismiss) && check.command.ends_with("echo @build=1") && check.place.root == place.root);
+        app.agents.clear();
+        assert!(tick(&app).1.is_empty(), "waits for the check");
+        check.finish("exit code 0\n@build=1\n@lines=12").unwrap();
+        let (_, actions) = tick(&app);
+        assert!(matches!(&actions[..], [Action::Info(m)] if m.contains("solo: score 75")), "{actions:?}");
+        assert!(!place.root.join("target").exists());
+
+        // The team: every role spawned in one place; the cost limit ends it.
+        let (_, actions) = tick(&app);
+        let team: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
+        assert_eq!(team.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["architect", "scrummaster", "developer", "tester", "e2e"]);
+        assert_eq!((team[0].model.as_deref(), team[2].model.as_deref()), (Some("opus-5"), Some("local")));
+        assert!(team.iter().all(|s| s.max_tokens.is_some() && s.place.is_some() && s.place == team[0].place) && team[0].system.contains("Goal: build it"));
+        app.agents = vec![agent("working", 2.5)];
+        let (_, actions) = tick(&app);
+        let Some(Action::Bash(check)) = actions.iter().find(|a| matches!(a, Action::Bash(_))) else { panic!("{actions:?}") };
+        check.finish("exit code 1").unwrap();
+        app.agents.clear();
+        tick(&app);
+        let (more, actions) = tick(&app);
+        assert!(!more);
+        let Some(Action::Info(report)) = actions.last() else { panic!("{actions:?}") };
+        let rows: Vec<&str> = report.lines().collect();
+        assert!(rows[0].contains("toy finished") && rows[3].starts_with("solo") && rows[3].ends_with("done; missed: plays"), "{report}");
+        assert!(rows[4].starts_with("team") && rows[4].contains("$2.50") && rows[4].contains("cost limit; missed: build, plays"), "{report}");
+        assert!(matches!(&run(&cfg, "benchmark", "status", &app)[..], [Action::Info(m)] if m == "no benchmark is running"));
+
+        // A perfect run (no failed_checks), and runs the server broke.
+        let file = dir.join("out/runs/toy/results.jsonl");
+        let line = |variant: &str, score: u32, rest: &str| format!(r#"{{"variant":"{variant}","outcome":"done","score":{score},"seconds":5,"tokens":1,"cost":0,"unpriced":0,"lines":1{rest}}}"#);
+        let lines = [line("a", 100, ""), line("a", 0, r#","invalid":true"#), line("b", 0, r#","invalid":true"#)];
+        std::fs::write(&file, lines.join("\n")).unwrap();
+        let actions = run(&cfg, "benchmark", "report toy", &app);
+        let Some(Action::Info(report)) = actions.last() else { panic!("{actions:?}") };
+        let rows: Vec<&str> = report.lines().collect();
+        assert!(rows[2].starts_with('a') && rows[2].contains(" 100 ") && rows[2].ends_with("done (+1 invalid)"), "{report}");
+        assert!(rows[3].starts_with('b') && rows[3].ends_with("invalid: done"), "{report}");
+
+        // A variant picks the team's layout.
+        let actions = run(&cfg, "benchmark", "toy pair", &ctx(&dir));
+        let Some(Action::Every(timer)) = actions.first() else { panic!("{actions:?}") };
+        timer.tick(&app).unwrap();
+        let specs: Vec<_> = take_actions().into_iter().filter_map(|a| if let Action::Spawn(s) = a { Some(s) } else { None }).collect();
+        // Stopping cleans up: no temp directory is left behind.
+        let tmp = specs[0].place.as_ref().unwrap().env.iter().find(|(k, _)| k == "TMPDIR").unwrap().1.clone();
+        assert!(Path::new(&tmp).is_dir());
+        run(&cfg, "benchmark", "stop", &app);
+        assert!(!timer.tick(&app).unwrap() && !Path::new(&tmp).exists());
+        take_actions();
+        let levels: Vec<_> = specs.into_iter().map(|s| (s.name, s.reasoning)).collect();
+        assert_eq!(levels, [("senior".to_string(), Some("high".to_string())), ("junior".to_string(), Some("off".to_string()))]);
+    }
+
+    /// The shipped benchmarks load, and their checks and variants make sense.
+    #[test]
+    fn shipped_benchmarks_are_valid() {
+        let lua = Lua::new();
+        let def: Table = lua.load(format!("local _ENV = {{}}; {}", include_str!("../benchmark/pacman.lua"))).eval().unwrap();
+        let script = include_str!("../benchmark/pacman.sh");
+        let mut total = 0;
+        for c in def.get::<Table>("checks").unwrap().sequence_values::<Table>() {
+            let c = c.unwrap();
+            total += c.get::<i64>("points").unwrap();
+            let key: String = c.get("key").unwrap();
+            assert!(script.contains(&format!("say {key} 1")), "pacman.sh never reports {key}");
+        }
+        assert_eq!(total, 100);
+        let names: Vec<String> = def.get::<Table>("variants").unwrap().sequence_values::<Table>().map(|v| v.unwrap().get("name").unwrap()).collect();
+        assert!(names.iter().enumerate().all(|(i, n)| !names[..i].contains(n)), "{names:?}");
+        for v in def.get::<Table>("variants").unwrap().sequence_values::<Table>().filter_map(|v| v.unwrap().get::<Option<Table>>("team").unwrap()) {
+            let layout: Option<String> = v.get("layout").unwrap();
+            let roles: &[&str] = match layout.as_deref() {
+                None | Some("scrum") => &["architect", "scrummaster", "developer", "tester", "e2e"],
+                Some("pair") => &["senior", "junior"],
+                Some(other) => panic!("no layout {other}"),
+            };
+            for role in v.get::<Option<std::collections::HashMap<String, String>>>("models").unwrap().unwrap_or_default().keys() {
+                assert!(roles.contains(&role.as_str()), "{role}");
+            }
+        }
+    }
+
     #[test]
     fn spawn_takes_a_reasoning_level() {
         let lua = Lua::new();
         let spawn = |opts: &str| {
             let opts: Table = lua.load(opts).eval().unwrap();
-            spawn_spec(&lua, "a".into(), Some(opts))
+            spawn_spec(&lua, "a".into(), Some(opts), false)
         };
         let level = |opts: &str| match spawn(opts).unwrap() {
             Action::Spawn(s) => s.reasoning,

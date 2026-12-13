@@ -94,7 +94,8 @@ from `gauntlet.chat = { system, max_tokens = 4096, temperature = 0.7,
 max_turns, auto_compact = 0.8, reasoning, tools }` (`max_turns`: requests per prompt, 50 with the agent, 8 without;
 `reasoning`: `"off"`, `"low"` or `"high"`, sent like an agent's `app.spawn { reasoning }`, unset leaves the
 server's default). `/reasoning off|low|high|default` switches it for this run (`/reasoning config` goes back to
-the config's), and the status line shows it as `∴low`. Chat requests go ahead of queued task runs (after a
+the config's), and the status line shows it as `∴low` (`∴low n/a` when the model
+doesn't support it, so nothing is sent; see `reasoning` under hosted models). Chat requests go ahead of queued task runs (after a
 run already in progress). Chat isn't written to the results files.
 
 Each reply ends with a line of its own stats (model, time, time to first token,
@@ -218,7 +219,7 @@ On the 86 labelled prompts in `prompts/routes.tsv`, measured on qwen4-35b-a3b on
 
 The same person wrote the labels and the catalog descriptions, so expect somewhat less on real prompts.
 
-`pick(ctx)` gets the prompt `text`, `mode`, `model`, `local_model`,
+`pick(ctx)` gets the prompt `text`, `mode`, `model`, `tier`, `thinking`, `reasoning`, `local_model`,
 `context_size`, `turn`, the `previous` pick, `can_route` (a nil would go to
 the router) and `routed` (the router's choice, to combine with a base prompt).
 The default rules in `prompts/select.lua` pick `debugger` for failures,
@@ -227,6 +228,13 @@ Changing the mode re-runs the rules for the current prompt.
 
 `/prompt` shows the pick, `/prompt reviewer+concise` pins a combination, and
 `/prompt auto` goes back to automatic. `/system <text>` overrides all of it.
+`adapt(ctx)` (optional) returns prompts to add for the model. It runs for every
+request of the chat and of background agents (`/team`), with `model`, `tier`,
+`thinking`, `reasoning`, `mode` and `background`. The shipped one gives agents
+on a small-tier model `agent-small-model`, and adds `no-thinking` when the model
+doesn't think at the current level; plan mode gets neither. `/prompt` shows what was added.
+It isn't used with `/system` or `gauntlet.chat.system`.
+
 Without `gauntlet.prompts`, `gauntlet.chat.system` is used as is. Router
 requests appear as "prompt router" in `/usage`.
 
@@ -318,7 +326,24 @@ Actions take effect, in order, when `run` returns:
 | `app.models` | the `gauntlet.models` names; `app.agents[i].model` is each agent's |
 | `app.stop(name)` / `app.dismiss()` | stop one (or, with `nil`, all) background agents / stop and remove them all |
 | `app.resume(name)` | resume one background agent (stopped, or paused at `max_turns`), or with `nil` every stopped one (like r in the Team view) |
-| `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels |
+| `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels; a field with `when = { <choice field> = <option> }` is shown and submitted only while that option is chosen |
+
+`app.spawn` also takes `max_tokens` (the longest reply, thinking included;
+default `gauntlet.chat.max_tokens`) and a directory of its own: `root`, with
+`writable = {...}`, `env = { NAME = "value" }` and `reads = "project"` (the agent
+can read only there, plus system directories and toolchains). Without `root` an
+agent works where the chat does. `app.agents[i]` also has `usage` (`requests`,
+`failed`, `prompt`, `completion`, `cost`, `unpriced`, since it was spawned), `error`
+(why its last request failed), `cut` (its last reply hit the token limit)
+and `silent` (its last reply had neither text nor tool calls).
+
+| | |
+|---|---|
+| `app.bash(command, { root, writable?, env?, reads?, timeout?, done = function(result) })` | run a command in the agent's sandbox without blocking; `done` gets `"exit code N"` and the output. `timeout` in seconds, default 120 |
+| `app.every(seconds, function(app) … end)` | call a function every few seconds with a fresh `app`, until it returns `false`; it outlives config reloads |
+| `app.save_agent(name, path)` | write an agent's conversation to a file as JSON |
+
+`root` and `app.bash` need `--! needs: workspace`, `app.save_agent` needs `files`.
 
 Usable anywhere, including tool handlers: `gauntlet.wake(name, text)` gives a
 background agent a message (it starts working if idle, otherwise it gets it
@@ -340,7 +365,7 @@ starts idle and its first `gauntlet.wake` starts it. They never ask for approval
 (`mode = "auto"`, the default) or only read (`mode = "plan"`). Their requests
 queue behind the chat's. When there are any, ctrl+t opens the Team view: the
 agents with their status and model, and the selected one's live transcript
-(j/k select, `/` or m picks its model, b shows or hides the board,
+(j/k select, `/` or m picks its model, e cycles its reasoning level, b shows or hides the board,
 pgup/pgdn scroll, x stops it, r resumes a stopped or paused one with its
 queued mail or a "continue" nudge, esc back).
 
@@ -394,16 +419,28 @@ when it's idle, so an agent whose step depends on another just waits for its
 email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1●`
 (working / idle); ctrl+t shows them working.
 
-- `/team default [goal]` (or a bare `/team` when no team is running) starts a
-  ready-made team for one goal: `architect` (works out the design and mails
+- `/team scrum [goal]` and `/team pair [goal]` start a ready-made team for one
+  goal. Both open the same form: ←/→ on `layout` switches between them. A bare
+  `/team` (when no team is running) or `/team default [goal]` opens it at
+  `gauntlet.team_layout` (else `scrum`).
+- **The scrum layout:** `architect` (works out the design and mails
   it), `scrummaster` (turns the design into tasks on the board and keeps it
   current), `developer` (implements its tasks, fixes reported bugs), `tester`
   (writes and runs automated tests) and `e2e` (uses the result by hand,
-  e.g. runs the CLI or drives a TUI in tmux). Layouts live in the `LAYOUTS`
-  table in `modules/team.lua`. Without a goal, `architect` asks you for it by
-  mail; answer with `/team say architect <goal>`.
-- **How many of each:** `/team default` first shows a form with one count per
-  role (↑↓ pick a role, ←→ or -/+ or digits change it, enter starts, esc
+  e.g. runs the CLI or drives a TUI in tmux).
+- **The pair layout:** `senior` works out the architecture, splits the work into
+  small steps and emails them to `junior` one at a time; `junior` writes the
+  code, runs the step's check and reports back; `senior` reads the result, runs
+  the check itself and sends the next step or a correction. Senior never edits
+  files. The idea is to pay for thinking once: give senior a strong model and
+  junior a small or fast one. Unless `gauntlet.team_reasoning` says otherwise,
+  senior starts at reasoning `high` and junior at `off`. There's no task board. Up
+  to 4 juniors can work on separate files, but one is the usual pair.
+- Without a goal, `architect` (or `senior`) asks you for it by mail; answer with
+  `/team say architect <goal>`. Layouts live in the `LAYOUTS` table in
+  `modules/team.lua`.
+- **How many of each:** under the layout, the form has one count per
+  role (↑↓ pick a role, ←→ or -/+ or digits change it, enter goes on, esc
   cancels). Up to 8 developers, testers and e2e testers, one architect, and zero
   or one scrummaster (zero means no board). A role with several members
   becomes `developer-1`, `developer-2`, …; mail to `developer` (or
@@ -435,7 +472,10 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   the team. Defaults come from `gauntlet.team_models` and
   `gauntlet.team_reasoning` (per role, e.g. `{ architect = "high", e2e =
   "off" }`). With only one model configured, the form asks only for the
-  reasoning levels. The Team view shows a level next to the agent's model.
+  reasoning levels. The Team view shows a level next to the agent's model
+  (`n/a` if that model doesn't support it). To change it while the team runs,
+  select the agent there and press e: default → off → low → high, skipping
+  levels its model doesn't support. It applies from the agent's next request.
 - **Task board:** a team with a `scrummaster` step has a board of tasks in
   TODO, INPROGRESS, BLOCKED and DONE (`board.json` next to the mailbox).
   Everyone can `read_board()`, but only the scrummaster changes it
@@ -460,7 +500,7 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   `name@model: task` (a `gauntlet.models` name, e.g. `review@opus-5: Review
   it`), set `gauntlet.team_models = { architect = "opus-5", scrummaster =
   "haiku-4.5", developer = "sonnet-5", tester = "haiku-4.5" }` in the config
-  for `/team default`, or
+  for the ready-made layouts (`senior` and `junior` for the pair), or
   switch while they run: in the Team view (ctrl+t), select the agent and press
   `/` (or m) for a model picker, or use `/team model <name|all> <model>`
   (`chat` goes back to following the chat's model). A switch applies from
@@ -498,6 +538,44 @@ Also: `/wtree` lists worktrees with their commits and uncommitted changes,
 `/wtree leave` returns to the main checkout without merging, `/wtree enter
 <name>` goes back into one, and `/wtree drop [name]` deletes one, branch and
 all. Needs the agent and a git repository with at least one commit.
+
+### Benchmarks (`/benchmark`, a module)
+
+`modules/benchmark.lua` has agents build the same thing alone, as a team and on
+different models, then checks and compares what they made. Nothing runs until
+you start it:
+
+- **`/benchmark`** lists the benchmarks; `pacman` (a Pac-Man TUI in Rust, from an
+  empty directory) is the first.
+- **`/benchmark pacman`** opens a form: which variants to run, how often, and the
+  limits per run (minutes and dollars). Variants are one agent (`solo-`),
+  the scrum team (`team-`) or the senior and junior pair (`pair-`). Local variants start as "run", variants
+  that cost money as "skip"; ones with a model you don't have aren't offered.
+- **`/benchmark pacman solo-35b team-35b`** runs those right away.
+- **`/benchmark status`**, **`stop`**, **`report [name]`**. The report has one row per
+  variant: score, time, tokens, cost, lines of code and the checks it missed.
+
+Runs go one after another, each in a new directory under
+`~/.gauntlet/benchmark/runs/<name>/` (`gauntlet.benchmark_dir` moves
+`~/.gauntlet/benchmark`) with the project, `result.json`, the agents'
+conversations, the check's logs and the team's mail; `results.jsonl` collects the
+results. You can watch in the Team view (ctrl+t). A run ends when every agent is
+idle or a limit is reached. An agent whose reply was cut off at the token limit,
+or came back empty, is told to go on, up to five times a run (`nudges` in the
+result). A failed request is retried three times, over about four minutes; if the
+server is still failing, the run is marked invalid and left out of the medians.
+
+The agents work without approvals in your sandbox settings, and can read only
+their own run's project, system directories and toolchains, so they can't copy an
+earlier run. The check runs in the same sandbox. Playing a result yourself doesn't.
+Podman and VM sandboxes aren't supported, and the cost limit can be overshot by
+the requests in flight.
+
+A benchmark is `benchmark/<name>.lua` next to `gauntlet.lua`: the prompt, limits,
+variants and what each check is worth, as plain data (it can't call functions),
+plus a bash script that prints `@key=1` for every check that passes.
+`benchmark/pacman.lua` describes the format. The score says whether the result
+works, not whether it's fun or well written: play it, read it.
 
 ### Parallel requests
 
@@ -829,9 +907,21 @@ of its own (`ANTHROPIC_API_KEY=sk-…`, one per line; `#` comments,
   272K at a higher rate). Cost is worked out per request, so the tier follows
   each prompt. Cached-input discounts aren't modelled, so with prompt caching
   the real bill is lower.
+- `tier`: `"small"` or `"large"`, which base prompt the model gets
+  (`agent-small-model` or `agent-default`). Default: small on a local server,
+  large on a hosted API.
+- `thinks`: whether the model thinks when no reasoning level is set (default
+  true). With `false` it gets the `no-thinking` prompt.
+- `reasoning`: which levels can be set. `false` for none (Claude's compatible
+  endpoint ignores `reasoning_effort`; also use it for local models that can't
+  think), or a table per level: `false` if unsupported (Gemini 3 and 4 can't
+  turn thinking off), or the request fields to send, e.g. `{ off = false, high =
+  { reasoning_effort = "xhigh" } }`. Levels not listed send the usual fields.
+  The level itself is `gauntlet.chat.reasoning` or `/reasoning`.
 
 The same keys at the top level (`gauntlet.key`, `gauntlet.params`,
-`gauntlet.context`, `gauntlet.price`) apply to the single `gauntlet.model`
+`gauntlet.context`, `gauntlet.price`, `gauntlet.tier`, `gauntlet.thinks`,
+`gauntlet.reasoning`) apply to the single `gauntlet.model`
 and to entries without their own `server`.
 
 Limits: thinking may not show (these endpoints don't stream llama.cpp's
@@ -866,6 +956,7 @@ tools may fail on it.
 - `src/memory.rs` — the project memory file (`GAUNTLET.md` / `AGENTS.md`).
 - `src/modules.rs` — Lua modules: `gauntlet.command`, `gauntlet.exec`, the `app` API.
 - `modules/wtree.lua` — the `/wtree` command (git worktrees), as a module.
+- `modules/benchmark.lua`, `benchmark/` — the `/benchmark` command and its benchmarks.
 - `modules/team.lua` — the `/team` command (agents with an inbox), as a module.
 - `src/tui/agents.rs` — background agents (`app.spawn`) and the Team view.
 - `src/input.rs` — multi-line prompt editor with soft wrapping.

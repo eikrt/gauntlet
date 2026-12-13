@@ -58,6 +58,16 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 -- and `parallel` the requests in flight at once. The same keys at the top
 -- level (gauntlet.key, …) apply to entries without their own server.
 
+-- `tier`, `thinks` and `reasoning` describe the model to the prompts and to
+-- /reasoning. tier = "small" gives it the stricter agent-small-model prompt,
+-- "large" agent-default (default: small on a local server, large on a hosted
+-- API). thinks = false says it doesn't think at its default level (default
+-- true); it then gets the no-thinking prompt. `reasoning` says which levels
+-- can be set: false for none, or per level false (unsupported) or the request
+-- fields to send, e.g. { off = false, high = { reasoning_effort = "xhigh" } };
+-- levels not listed use the usual fields. The small tiers below are a guess:
+-- prompts/bench-agent.lua compares the prompts on a model.
+
 -- `price` is USD per million tokens, for the cost column of the usage
 -- dashboard (/usage): { input, output, long? }, where long = { above, input,
 -- output } is the rate once a request's prompt exceeds `above` tokens.
@@ -68,14 +78,16 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 -- 4.5 (200K). Sampling parameters are rejected (400) by the Claude 5 models
 -- and Opus 4.7/4.8, so those drop `temperature` (`sampling = true` keeps it).
 -- `max_tokens` is raised from the chat's 4096 so that an agent's `write` of a
--- whole file isn't cut off mid tool call.
+-- whole file isn't cut off mid tool call. The endpoint ignores
+-- `reasoning_effort`, so no reasoning level can be set; the Claude 5 models
+-- think by default, the older ones don't.
 local function claude(m)
     local params = { max_tokens = 32000 }
     if not m.sampling then params.temperature = false end
     return {
         name = m[1], model = m[2], server = "https://api.anthropic.com/v1", key = "ANTHROPIC_API_KEY",
         context = m.context or 1000000, parallel = 4, price = { input = m.input, output = m.output },
-        params = params,
+        params = params, reasoning = false, thinks = m.thinks, tier = m.tier,
     }
 end
 
@@ -91,34 +103,37 @@ local function openai(m)
         context = 1050000, parallel = 4,
         params = { max_tokens = false, max_completion_tokens = 32768, temperature = false },
         price = { input = m.input, output = m.output, long = { above = 272000, input = m.long[1], output = m.long[2] } },
+        reasoning = m.reasoning, tier = m.tier,
     }
 end
 
 -- Google ($GEMINI_API_KEY) via the Gemini API's OpenAI-compatible endpoint.
--- Output prices include thinking tokens.
+-- Output prices include thinking tokens. Thinking can't be turned off on
+-- Gemini 3 and 4.
 local function gemini(m)
     return {
         name = m[1], model = m[1], server = "https://generativelanguage.googleapis.com/v1beta/openai",
         key = "GEMINI_API_KEY", context = 1000000, parallel = 4, price = { input = m.input, output = m.output },
+        reasoning = { off = false }, tier = m.tier,
     }
 end
 
 gauntlet.models = {
     "qwen4-35b-a3b",   -- the local server above stays first, so it's the chat's default (free)
     claude { "sonnet-5", "claude-sonnet-5", input = 2, output = 10 },
-    claude { "sonnet-4.6", "claude-sonnet-4-6", input = 3, output = 15, sampling = true },
+    claude { "sonnet-4.6", "claude-sonnet-4-6", input = 3, output = 15, sampling = true, thinks = false },
     claude { "opus-5.5", "claude-opus-5-5", input = 4, output = 20 },
     claude { "opus-5", "claude-opus-5", input = 5, output = 25 },
-    claude { "opus-4.8", "claude-opus-4-8", input = 5, output = 25 },
-    claude { "opus-4.7", "claude-opus-4-7", input = 5, output = 25 },
-    claude { "opus-4.6", "claude-opus-4-6", input = 5, output = 25, sampling = true },
+    claude { "opus-4.8", "claude-opus-4-8", input = 5, output = 25, thinks = false },
+    claude { "opus-4.7", "claude-opus-4-7", input = 5, output = 25, thinks = false },
+    claude { "opus-4.6", "claude-opus-4-6", input = 5, output = 25, sampling = true, thinks = false },
     claude { "fable-5.1", "claude-fable-5-1", input = 10, output = 50 },
     claude { "fable-5", "claude-fable-5", input = 10, output = 50 },
-    claude { "haiku-4.5", "claude-haiku-4-5", input = 1, output = 5, sampling = true, context = 200000 },
-    openai { "gpt-6.2-astra", input = 8, output = 40, long = { 16, 60 } },
-    openai { "gpt-6.2-sol", input = 2, output = 10, long = { 4, 15 } },
+    claude { "haiku-4.5", "claude-haiku-4-5", input = 1, output = 5, sampling = true, context = 200000, thinks = false, tier = "small" },
+    openai { "gpt-6.2-astra", input = 8, output = 40, long = { 16, 60 }, reasoning = { off = false } },
+    openai { "gpt-6.2-sol", input = 2, output = 10, long = { 4, 15 }, reasoning = { off = false } },
     openai { "gpt-6.1-terra", input = 1, output = 5, long = { 2, 7.5 } },
-    openai { "gpt-6-luna", input = 0.1, output = 0.5, long = { 0.2, 0.75 } },
+    openai { "gpt-6-luna", input = 0.1, output = 0.5, long = { 0.2, 0.75 }, tier = "small" },
     gemini { "gemini-4-carbon", input = 4, output = 20 },
     gemini { "gemini-4-neon", input = 3, output = 15 },
     gemini { "gemini-4-hydrogen", input = 1.5, output = 7.5 },
@@ -126,8 +141,8 @@ gauntlet.models = {
     -- 2027-01-01 they cost input = 1.5, output = 7.5.
     gemini { "gemini-3.8-flash", input = 0.75, output = 3.75 },
     gemini { "gemini-3.6-flash", input = 0.75, output = 3.75 },
-    gemini { "gemini-3.5-flash-lite", input = 0.3, output = 2.5 },
-    gemini { "gemini-3.1-flash-lite", input = 0.25, output = 1.5 },
+    gemini { "gemini-3.5-flash-lite", input = 0.3, output = 2.5, tier = "small" },
+    gemini { "gemini-3.1-flash-lite", input = 0.25, output = 1.5, tier = "small" },
 }
 
 -- Requests run in parallel up to the server's slot count (llama-server -np);
@@ -145,14 +160,19 @@ gauntlet.models = {
 -- loading files beside it; relative paths in dofile/io.open are relative to
 -- the directory gauntlet was started in.
 
--- /team default asks how many of each role to start; these are the defaults.
+-- /team asks which layout to start: "scrum" (architect, scrummaster, developer,
+-- tester, e2e) or "pair" (senior designs and reviews, junior codes). This is the
+-- one it starts at.
+-- gauntlet.team_layout = "scrum"   -- the default
+-- It also asks how many of each role to start, and each one's model; these are the defaults.
 -- gauntlet.team_counts = { developer = 2, tester = 1 }
+-- gauntlet.team_models = { senior = "opus-5.5", junior = "qwen4-35b-a3b" }
 -- How developers, testers and e2e testers use the scrummaster's board (also in that
 -- form): "follow" (board tasks + small direct requests), "strict" (board tasks
 -- only) or "ignore" (free hand; the board just tracks).
 -- gauntlet.team_board = "follow"   -- the default
 -- Each member's reasoning level (also in the form): "off", "low" or "high";
--- unset leaves the server's default. Sent to llama.cpp as the chat template's
+-- unset leaves the server's default (a pair's senior gets high, its junior off). Sent to llama.cpp as the chat template's
 -- enable_thinking = false (off) or reasoning_effort, to hosted APIs as reasoning_effort.
 -- gauntlet.team_reasoning = { architect = "high", e2e = "off" }
 
@@ -221,6 +241,7 @@ if ok then
         load    = prompts.load,
         pick    = dofile(prompt_dir .. "/select.lua"),
         default = { "agent-default" },
+        adapt   = prompts.adapt,                -- adds prompts for the model (tier, thinking)
         catalog = prompts.catalog(),
     }
 end

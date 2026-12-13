@@ -5,13 +5,20 @@
 --                                    1. Write the parser in src/parse.rs
 --                                    tests: Write tests for the parser   (name: step)
 --                                    review@opus-5: Review it   (name@model: step)
---   /team default [goal]           a ready-made team: architect, scrummaster (runs the
+--   /team scrum [goal]             a ready-made team: architect, scrummaster (runs the
 --                                    task board), developer, tester and e2e (tries
---                                    the result by hand). A form asks how many of each
---                                    (e.g. 4 developers: developer-1 .. developer-4;
---                                    mail to "developer" reaches all of them), then
---                                    which model each member runs on. Without
---                                    a goal, architect asks you for one
+--                                    the result by hand)
+--   /team pair [goal]              a pair: senior (designs, plans, reviews; a strong
+--                                    model that thinks) and junior (writes the code,
+--                                    one step at a time; a small model with
+--                                    thinking off or low)
+--                                  Both open a form: ←→ on `layout` switches between
+--                                    them, then how many of each role (e.g. 4
+--                                    developers: developer-1 .. developer-4; mail to
+--                                    "developer" reaches all of them), then each
+--                                    member's model and reasoning. Without a goal,
+--                                    architect or senior asks you for one
+--   /team default [goal]           the layout in gauntlet.team_layout (else scrum)
 --   /team                          with no team: /team default; else who's on the
 --                                    team and the latest mail
 --   /team board                    the task board (TODO, INPROGRESS, BLOCKED, DONE)
@@ -45,11 +52,12 @@
 -- the scrummaster, except the user's) or ignore (tracking only, free hand).
 --
 -- Agents follow the chat's model unless they have their own: name@model in a
--- plan, gauntlet.team_models for the default layout (e.g. { architect =
+-- plan, gauntlet.team_models for the layouts' roles (e.g. { architect =
 -- "opus-5", developer = "sonnet-5", tester = "haiku-4.5" }), or /team model.
 -- The same form sets each member's reasoning level (default: the server's own;
 -- off, low, high), with defaults from gauntlet.team_reasoning (e.g.
--- { architect = "high", e2e = "off" }).
+-- { architect = "high", e2e = "off" }); the pair's are high for senior and off
+-- for junior unless set there.
 
 local function team_dir(app)
     return (app.data_dir or (app.cwd .. "/.gauntlet")) .. "/team"
@@ -434,6 +442,9 @@ local function board_rule(step, names)
     return step.on_board and ("\n" .. rules.member) or ""
 end
 
+-- How the members hand work over, unless their layout has its own `flow`.
+local FLOW = "Work only on your part; don't redo teammates' parts. If your part needs a teammate's work first, say so in one line and stop: you'll be woken when their email arrives. When your part is done, email the teammates whose steps depend on it (what you did, which files) and send \"user\" a short summary. Then stop."
+
 local function system_for(k, step, names, plan)
     local others = {}
     for _, n in ipairs(names) do
@@ -444,13 +455,14 @@ local function system_for(k, step, names, plan)
 Your part is step %d: %s
 Teammates: %s.
 Coordinate by email: send_message(to, subject, body) with `to` = a teammate's name, "all", or "user" (the human lead); read_inbox() shows your mail. New mail is delivered to you automatically as a message, even when you're idle.
-Work only on your part; don't redo teammates' parts. If your part needs a teammate's work first, say so in one line and stop: you'll be woken when their email arrives. When your part is done, email the teammates whose steps depend on it (what you did, which files) and send "user" a short summary. Then stop.]])
-        :format(step.name, #names, plan, k, step.task, #others > 0 and table.concat(others, ", ") or "none")
+%s]])
+        :format(step.name, #names, plan, k, step.task, #others > 0 and table.concat(others, ", ") or "none", step.flow or FLOW)
     .. (step.waits and ("\nYou begin when %s emails you; that email is your go-ahead. Until then, don't start your part (no reading around or testing on your own)."):format(step.waits) or "")
         .. group_note(step.name, names)
         .. ((has(names, SCRUM) and step.name ~= SCRUM) and ("\nThe task board is owned by %s: read_board() shows it, but only %s changes it. Email %s whenever one of your tasks changes state (\"#3 → INPROGRESS\", \"#3 → DONE: what you did\", \"#3 → BLOCKED: why\"); don't assume a change is on the board until it's confirmed."):format(SCRUM, SCRUM, SCRUM)
             .. (step.board_mode ~= "strict" and " Discuss details (bugs, how to run things) directly with the teammate concerned." or "") or "")
         .. board_rule(step, names)
+        .. (step.rules and ("\n" .. step.rules) or "")
 end
 
 -- One step per non-empty line; "1." / "-" prefixes are dropped, "name: task"
@@ -478,20 +490,57 @@ local function parse_steps(arg)
 end
 
 -- Ready-made teams: /team <layout> <goal>. Each role is { name, task, waits,
--- min, max, hint }: /team asks how many of each to start (min..max, see
+-- min, max, hint, rules, reasoning } (`rules` goes into that member's system prompt
+-- only, `reasoning` is its default level), and a layout's `flow` replaces FLOW: /team asks how many of each to start (min..max, see
 -- start_layout), and a role with several members becomes name-1, name-2, ...;
 -- the goal is put at the top of the plan every agent sees. A step with `waits`
 -- starts idle and begins when that teammate's email wakes it, so it can't
 -- jump ahead (e.g. test the wrong thing before there is anything to test).
 local LAYOUTS = {
-    default = {
+    scrum = {
         { "architect", "Work out how to reach the goal: read the relevant code, then decide the design (files to change, interfaces, behaviour, and the UI if there is one). Email it, with the goal and where the work happens (files, directories), to scrummaster, who turns it into tasks, and to developer for context. Don't write the code yourself.", min = 1, max = 1, hint = "works out the design" },
         { "scrummaster", "Run the task board. From architect's design, add small tasks with board_add, each owned by the teammate who does it (developer builds, tester writes and runs automated tests, e2e tries the result by hand) and given story points for how much time it will take (1, 2, 3, 5, 8; split anything bigger), and email each owner their task ids. You are the only one who changes the board: when a teammate emails a state change (#id → INPROGRESS, DONE or BLOCKED), apply it with board_move and confirm. When a task is DONE, tell whoever it unblocks (e.g. tester and e2e once developer's work is done); when one is BLOCKED, help unblock it or ask user. When a role has several members (developer-1, developer-2, ...), give each their own tasks, split so they don't edit the same files. When every task is DONE, or something needs a human, send user the board (read_board). Don't write code.", "architect", min = 0, max = 1, hint = "runs the task board (0: no board)" },
         { "developer", "Implement your tasks from the board, following architect's design. Report each task's state changes to scrummaster. When it builds, tell tester and e2e what changed and how to run it. Fix the bugs they report and tell them when to check again.", "scrummaster", min = 0, max = 8, hint = "builds it", board = true },
         { "tester", "Do your tasks from the board: write automated tests from architect's design, where the project keeps its tests; once developer's code is ready, run them and email developer the failures with details. Re-run them after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "automated tests", board = true },
         { "e2e", "Do your end-to-end tasks from the board: once developer says it's ready, use the result the way a user would (run the program, CLI or TUI through bash; tmux works for interactive apps) and email developer anything broken or awkward, with exact steps to reproduce. Check again after fixes. Report each task's state changes to scrummaster.", "scrummaster", min = 0, max = 8, hint = "end-to-end, by hand", board = true },
     },
+    -- The thinking happens once, in senior's emails, so junior can be a small
+    -- model that doesn't think: its steps leave nothing to decide.
+    pair = {
+        flow = "You work as a pair, in a loop: senior emails junior one step, junior does it and reports back, senior reviews it and emails the next step or a correction. Nobody else keeps this going: never end your turn without having emailed the other (or \"user\", once the goal is reached or only a human can help). After that email, stop; the reply wakes you. The exception: an email that asks nothing of you (thanks, \"all done\") gets no reply; just stop.",
+        { "senior", "Own the design and the result: read the relevant code, decide the architecture, split the work into small steps, email them to junior one at a time, and review each before the next. Don't write the code yourself.", min = 1, max = 1, hint = "designs, plans, reviews: a strong model", reasoning = "high",
+          rules = [[How to work as senior. Junior writes all the code, on a small model that hardly thinks: every decision has to be made in your emails.
+- First read the relevant code and decide the architecture: files, data structures, interfaces, behaviour, edge cases, how it's tested (and the UI, if there is one). Then list the steps for yourself, in an order where each one builds and can be checked.
+- A step is what junior can write and check in one go: one file, or a few related functions. Email only one step at a time, with these parts:
+  Goal: one sentence, and how it fits the design.
+  Files: the exact paths to create or change.
+  Do: numbered instructions with the exact names, signatures, types and algorithm, and the edge cases. Give a snippet where it's tricky.
+  Check: the exact command to run and what it must show.
+- Leave no choices open ("pick a suitable structure") and don't refer to things junior hasn't been told.
+- When junior reports, don't take its word for it: read what changed and run the check yourself. If it's right, email the next step. If not, email the fix: the file and place, what is wrong, what it must be instead.
+- If the same step fails twice, the step was too big or unclear: split it, or put the code itself in the email.
+- Never create or edit project files, not even for a one-line fix; email it to junior. Use bash to read, build, test and run.
+- With several juniors (junior-1, junior-2, ...), give each its own step, in different files, by name.
+- After the last step, build, test and use the whole result the way a user would (tmux works for interactive programs), and send what's wrong back as steps. Once the goal is reached, email "user" (only user; junior needs no closing email) what was built, how to run it and what's left out.]] },
+        { "junior", "Write the code: do the step senior emails you, exactly as described, check it, and report back to senior.", "senior", min = 1, max = 4, hint = "writes the code: a small model, thinking off or low", reasoning = "off",
+          rules = [[How to work as junior. Senior makes the design decisions; you turn each step into working code.
+1. Read the files the step names, if they exist.
+2. Write the code as described, with exactly the names, signatures and paths given. Change only the files the step names. Don't add features, dependencies or cleanups, and don't start on later steps.
+3. Run the step's check. If it fails, read the error, fix your code and run it again.
+4. Email senior: the files you changed, the check's command and result, and anything you did differently from the step. Keep it under 10 lines. Then stop.
+If the step is unclear, or doesn't fit the code you find, don't guess: email senior one precise question and stop.
+If the check still fails after 3 attempts, email senior the command, the error output and what you tried, and stop.
+Send your emails to senior, not to user.]] },
+    },
 }
+local LAYOUT_NAMES = { "scrum", "pair" }
+
+-- The layout a word stands for, or nil.
+local function layout_named(word)
+    if word == "default" then return LAYOUTS[gauntlet.team_layout] and gauntlet.team_layout or "scrum" end
+    if word == "pair-programmer" then return "pair" end
+    return LAYOUTS[word] and word
+end
 
 local function archive(dir)
     local stamp = os.date("%Y%m%d-%H%M%S")
@@ -513,7 +562,7 @@ local function run(arg, app)
     local sub, rest = arg:match("^(%S*)%s*(.-)%s*$")
     local one_line = not arg:find("\n")
 
-    -- With no team, a bare /team starts the default layout (below).
+    -- With no team, a bare /team opens the form on the default layout (below).
     if arg == "" and #app.agents == 0 then
         sub = "default"
     elseif arg == "" then
@@ -574,7 +623,7 @@ local function run(arg, app)
     -- A layout name plus a goal (which may span lines), or else a plan: one agent per step.
     if not app.agent then return app.info("/team needs the agent (gauntlet.agent in the config)") end
     if #app.agents > 0 then return app.info("a team is already working: /team clear first, or /team say to talk to it") end
-    local layout = LAYOUTS[sub]
+    local layout = layout_named(sub)
     if layout then
         local goal = arg:match("^%S+%s+(.-)%s*$")
         return start_layout(app, dir, layout, goal ~= "" and goal or nil)
@@ -609,13 +658,15 @@ function spawn_team(app, dir, steps, goal, asks)
     plan = table.concat(plan, "\n")
     for _, s in ipairs(steps) do
         local k = s.k
+        local place = s.place or {}
         app.spawn(s.name, {
             prompt = not s.waits and ("Begin your part (step %d): %s"):format(k, s.task) or nil,
             system = system_for(k, s, names, plan),
             tools = tools_for(s.name, names, dir),
-            mode = app.mode == "plan" and "plan" or "auto",
+            mode = app.mode == "plan" and not s.place and "plan" or "auto",
             model = s.model,
             reasoning = s.reasoning,
+            root = place.root, writable = place.writable, env = place.env, reads = place.reads,
         })
     end
     local mode = steps[1] and steps[1].board_mode
@@ -653,40 +704,68 @@ local function expand(layout, counts)
         if #members[r[1]] > 0 then
             k = k + 1
             for _, name in ipairs(members[r[1]]) do
-                steps[#steps + 1] = { name = name, role = r[1], k = k, task = r[2], waits = waits_for(r[1]), model = models[r[1]], reasoning = reasoning[r[1]], on_board = r.board }
+                steps[#steps + 1] = { name = name, role = r[1], k = k, task = r[2], waits = waits_for(r[1]), model = models[r[1]], reasoning = reasoning[r[1]] or r.reasoning,
+                    on_board = r.board, rules = r.rules, flow = layout.flow, hint = r.hint }
             end
         end
     end
     return steps
 end
 
--- Ask how many of each role to start (gauntlet.team_counts gives the
--- defaults), then spawn them.
+-- Ask which layout (starting at `layout`) and how many of each of its roles to
+-- start (gauntlet.team_counts gives the defaults), then spawn them.
 function start_layout(app, dir, layout, goal)
-    local asks
-    if not goal then
-        asks = layout[1][1]
-        goal = ("not given yet: %s asks \"user\" what to build and passes the answer on"):format(asks)
-    end
     local defaults = type(gauntlet.team_counts) == "table" and gauntlet.team_counts or {}
-    local fields = {}
-    for _, r in ipairs(layout) do
-        fields[#fields + 1] = { name = r[1], value = defaults[r[1]] or 1, min = r.min or 0, max = r.max or 8, hint = r.hint }
+    local fields = { {
+        name = "layout", choices = LAYOUT_NAMES, value = layout,
+        hint = "scrum: a team with a task board · pair: senior plans, junior codes",
+    } }
+    for _, l in ipairs(LAYOUT_NAMES) do
+        for _, r in ipairs(LAYOUTS[l]) do
+            fields[#fields + 1] = { name = r[1], value = defaults[r[1]] or 1, min = r.min or 0, max = r.max or 8, hint = r.hint, when = { layout = l } }
+        end
     end
     local mode = has(BOARD_MODES, gauntlet.team_board) and gauntlet.team_board or "follow"
     fields[#fields + 1] = {
         name = "board", choices = BOARD_MODES, value = mode,
         hint = "follow: board tasks + small direct asks · strict: board only · ignore: free hand",
+        when = { layout = "scrum" },
     }
     app.form({
-        title = "team: how many of each?",
+        title = "team: which layout, how many of each?",
         fields = fields,
         submit = function(counts)
-            local steps = expand(layout, counts)
+            local picked, asks = LAYOUTS[counts.layout], nil
+            if not goal then
+                asks = picked[1][1]
+                goal = ("not given yet: %s asks \"user\" what to build and passes the answer on"):format(asks)
+            end
+            local steps = expand(picked, counts)
             for _, s in ipairs(steps) do s.board_mode = counts.board end
             pick_models(app, dir, steps, goal, asks)
         end,
     })
+end
+
+-- For other modules (/benchmark): start a layout without asking.
+-- opts: layout ("scrum", the default, or "pair"), goal, counts = { role = n } (default 1 each), model (for everyone),
+-- models and reasoning = { role = ... }, board (a board mode), place = { root,
+-- writable, env, reads } (as in app.spawn; needs the caller's `workspace`
+-- permission). Returns the members' names.
+function gauntlet.team_start(app, opts)
+    if #app.agents > 0 then error("a team is already working", 0) end
+    local layout = LAYOUTS[opts.layout or "scrum"] or error("no team layout called " .. tostring(opts.layout), 0)
+    local steps, names = expand(layout, opts.counts or {}), {}
+    for i, s in ipairs(steps) do
+        s.model = (opts.models or {})[s.role] or opts.model or s.model
+        if s.model and not has(app.models, s.model) then error("no model called " .. s.model, 0) end
+        s.reasoning = (opts.reasoning or {})[s.role] or s.reasoning
+        s.board_mode = opts.board or "follow"
+        s.place = opts.place
+        names[i] = s.name
+    end
+    spawn_team(app, team_dir(app), steps, opts.goal)
+    return names
 end
 
 local CHAT_MODEL = "chat's model"
@@ -700,17 +779,15 @@ function pick_models(app, dir, steps, goal, asks)
     local pick_model = #app.models >= 2
     local choices = { CHAT_MODEL }
     for _, m in ipairs(app.models) do choices[#choices + 1] = m end
-    local hints = {}
-    for _, r in ipairs(LAYOUTS.default) do hints[r[1]] = r.hint end
     local fields = {}
     for _, s in ipairs(steps) do
         if pick_model then
-            fields[#fields + 1] = { name = s.name, choices = choices, value = s.model or CHAT_MODEL, hint = hints[s.role] }
+            fields[#fields + 1] = { name = s.name, choices = choices, value = s.model or CHAT_MODEL, hint = s.hint }
         end
         fields[#fields + 1] = {
             name = s.name .. ":reasoning", label = pick_model and "  reasoning" or s.name, choices = REASONING,
             value = has(REASONING, s.reasoning) and s.reasoning or "default",
-            hint = not pick_model and hints[s.role] or nil,
+            hint = not pick_model and s.hint or nil,
         }
     end
     app.form({
@@ -729,7 +806,7 @@ function pick_models(app, dir, steps, goal, asks)
 end
 
 gauntlet.command("team", {
-    usage = "/team [default [goal] | <steps>]",
+    usage = "/team [scrum|pair [goal] | <steps>]",
     description = "agents that work on a plan together and email each other; /team board, mail, say, model, stop, resume, clear",
     run = run,
 })

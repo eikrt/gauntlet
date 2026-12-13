@@ -1,5 +1,6 @@
 //! First run: finding the default config, and offering to create
-//! `~/.gauntlet` (the shipped `gauntlet.lua`, `modules/` and `prompts/`,
+//! `~/.gauntlet` (the shipped `gauntlet.lua`, `benchmark/`, `modules/` and
+//! `prompts/`,
 //! embedded in the binary) when there's none.
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -9,6 +10,9 @@ use std::path::{Path, PathBuf};
 const DEFAULTS: &[(&str, &str)] = &[
     ("gauntlet.lua", include_str!("../gauntlet.lua")),
     (".env.example", include_str!("../.env.example")),
+    ("benchmark/pacman.lua", include_str!("../benchmark/pacman.lua")),
+    ("benchmark/pacman.sh", include_str!("../benchmark/pacman.sh")),
+    ("modules/benchmark.lua", include_str!("../modules/benchmark.lua")),
     ("modules/team.lua", include_str!("../modules/team.lua")),
     ("modules/wtree.lua", include_str!("../modules/wtree.lua")),
     ("prompts/README.md", include_str!("../prompts/README.md")),
@@ -20,6 +24,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompts/chat/commit-message.md", include_str!("../prompts/chat/commit-message.md")),
     ("prompts/chat/concise.md", include_str!("../prompts/chat/concise.md")),
     ("prompts/chat/debugger.md", include_str!("../prompts/chat/debugger.md")),
+    ("prompts/chat/no-thinking.md", include_str!("../prompts/chat/no-thinking.md")),
     ("prompts/chat/pair-programmer.md", include_str!("../prompts/chat/pair-programmer.md")),
     ("prompts/chat/planner.md", include_str!("../prompts/chat/planner.md")),
     ("prompts/chat/reviewer.md", include_str!("../prompts/chat/reviewer.md")),
@@ -70,7 +75,7 @@ pub fn default_config() -> Result<PathBuf, String> {
 
 /// Writes the default files into `dir`, keeping any that already exist.
 /// Returns how many were written.
-fn create(dir: &Path) -> std::io::Result<usize> {
+pub(crate) fn create(dir: &Path) -> std::io::Result<usize> {
     let mut written = 0;
     for (name, contents) in DEFAULTS {
         let path = dir.join(name);
@@ -98,9 +103,11 @@ mod tests {
                 assert!(DEFAULTS.iter().any(|(n, _)| *n == name), "{name} isn't in setup::DEFAULTS");
             }
         }
-        for entry in std::fs::read_dir(root.join("modules")).unwrap() {
-            let name = format!("modules/{}", entry.unwrap().file_name().to_string_lossy());
-            assert!(DEFAULTS.iter().any(|(n, _)| *n == name), "{name} isn't in setup::DEFAULTS");
+        for dir in ["modules", "benchmark"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let name = format!("{dir}/{}", entry.unwrap().file_name().to_string_lossy());
+                assert!(DEFAULTS.iter().any(|(n, _)| *n == name), "{name} isn't in setup::DEFAULTS");
+            }
         }
     }
 

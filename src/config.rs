@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -52,6 +53,99 @@ pub struct Target {
     pub parallel: Option<usize>,
     /// USD per million tokens (`price`), for the usage dashboard.
     pub price: Option<Price>,
+    /// What prompts and the reasoning level should know about the model.
+    pub traits: Traits,
+}
+
+impl Target {
+    /// Whether tasks run the same on `other`: all but the traits, which only
+    /// the chat and agents use, so changing them doesn't re-run tasks.
+    pub fn same_for_tasks(&self, other: &Target) -> bool {
+        Target { traits: other.traits.clone(), ..self.clone() } == *other
+    }
+}
+
+/// How much guidance a model's prompts give it (`tier`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tier {
+    Small,
+    Large,
+}
+
+impl Tier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Tier::Small => "small",
+            Tier::Large => "large",
+        }
+    }
+}
+
+/// A model's `tier`, `thinks` and `reasoning`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Traits {
+    pub tier: Tier,
+    /// Whether it thinks when no reasoning level is set.
+    pub thinks: bool,
+    /// Levels configured by hand: the request fields to send, or `None` for
+    /// an unsupported level. Others use `client::reasoning_extra`.
+    pub reasoning: BTreeMap<String, Option<serde_json::Value>>,
+    /// The server is llama.cpp's (`client::has_props`).
+    pub local: bool,
+}
+
+impl Traits {
+    fn new(own: &Endpoint, server: &str) -> Traits {
+        let local = crate::client::has_props(server, &own.access);
+        Traits {
+            tier: own.tier.unwrap_or(if local { Tier::Small } else { Tier::Large }),
+            thinks: own.thinks.unwrap_or(true),
+            reasoning: own.reasoning.clone().unwrap_or_default(),
+            local,
+        }
+    }
+
+    /// The request fields for a reasoning level; `None` if the model doesn't
+    /// support it.
+    pub fn reasoning_fields(&self, level: &str) -> Option<serde_json::Value> {
+        match self.reasoning.get(level) {
+            Some(fields) => fields.clone(),
+            None => Some(crate::client::reasoning_extra(level, self.local)),
+        }
+    }
+
+    /// `level` if the model supports it, else `None` (its default).
+    pub fn effective<'a>(&self, level: Option<&'a str>) -> Option<&'a str> {
+        level.filter(|l| self.reasoning_fields(l).is_some())
+    }
+
+    /// Whether the model thinks before it replies at this level.
+    pub fn thinking(&self, level: Option<&str>) -> bool {
+        self.effective(level).map_or(self.thinks, |l| l != "off")
+    }
+
+    /// Why `level` can't be used on the model `name`, or `None` if it can.
+    pub fn unsupported(&self, name: &str, level: &str) -> Option<String> {
+        if self.reasoning_fields(level).is_some() {
+            return None;
+        }
+        let levels: Vec<&str> = crate::client::REASONING.into_iter().filter(|l| self.reasoning_fields(l).is_some()).collect();
+        let instead = if levels.is_empty() { "its level can't be set here".to_string() } else { format!("it supports {}", levels.join(", ")) };
+        Some(format!("{name} doesn't support reasoning {level} ({instead})"))
+    }
+
+    /// The level after `level` in the cycle default → off → low → high (`None`:
+    /// the server's default), skipping the ones the model doesn't support.
+    pub fn next_level(&self, level: Option<&str>) -> Option<&'static str> {
+        let levels = crate::client::REASONING;
+        let start = level.and_then(|l| levels.iter().position(|x| *x == l)).map_or(0, |i| i + 1);
+        levels[start..].iter().copied().find(|l| self.reasoning_fields(l).is_some())
+    }
+
+    /// The level as shown next to a model: `high`, or `high n/a`.
+    pub fn level_label(&self, level: &str) -> String {
+        if self.reasoning_fields(level).is_some() { level.to_string() } else { format!("{level} n/a") }
+    }
 }
 
 /// A task registered by the Lua config via `task(name, opts)`.
@@ -142,6 +236,9 @@ pub struct PromptSettings {
     pub load: Function,
     /// `pick(ctx) -> { names } | nil`; required unless `router = "llm"`.
     pub pick: Option<Function>,
+    /// `adapt(ctx) -> { names } | nil`: prompts to add for the model, for
+    /// the chat and background agents, on every request.
+    pub adapt: Option<Function>,
     /// Used when nothing else gives a pick.
     pub default: Vec<String>,
     pub router: Router,
@@ -161,6 +258,31 @@ impl PromptSettings {
         }
         Ok(parts.join("\n\n"))
     }
+
+    /// The names `adapt` adds for a model at a reasoning level, without those
+    /// in `used`. `mode` is `None` in a plain chat.
+    pub fn adaptations(&self, lua: &Lua, target: &Target, level: Option<&str>, mode: Option<&str>, background: bool, used: &[String]) -> Result<Vec<String>, String> {
+        let Some(adapt) = &self.adapt else { return Ok(Vec::new()) };
+        let call = || -> mlua::Result<Option<Vec<String>>> {
+            let ctx = lua.create_table()?;
+            model_ctx(&ctx, target, level)?;
+            ctx.set("mode", mode)?;
+            ctx.set("background", background)?;
+            adapt.call(ctx)
+        };
+        let mut names = call().map_err(|e| format!("adapt failed: {}", first_line(&e.to_string())))?.unwrap_or_default();
+        names.retain(|n| !used.contains(n));
+        Ok(names)
+    }
+}
+
+/// What `pick` and `adapt` are told about the model. `reasoning` is the level
+/// in effect (nil: the model's default, also for an unsupported level).
+pub fn model_ctx(ctx: &Table, target: &Target, level: Option<&str>) -> mlua::Result<()> {
+    ctx.set("model", target.name.as_str())?;
+    ctx.set("tier", target.traits.tier.as_str())?;
+    ctx.set("thinking", target.traits.thinking(level))?;
+    ctx.set("reasoning", target.traits.effective(level))
 }
 
 /// The first line of a Lua error (the rest is a traceback).
@@ -178,6 +300,7 @@ fn prompt_settings(value: Value, targets: &[Target]) -> Result<Option<PromptSett
     let err = |msg: String| -> Box<dyn std::error::Error> { format!("gauntlet.prompts: {msg}").into() };
     let load: Function = t.get("load").map_err(|_| err("needs `load`, a function from a prompt name to its text (prompts.load)".into()))?;
     let pick: Option<Function> = t.get("pick").map_err(|_| err("`pick` must be a function(ctx)".into()))?;
+    let adapt: Option<Function> = t.get("adapt").map_err(|_| err("`adapt` must be a function(ctx)".into()))?;
     let router = match t.get::<Option<String>>("router")?.as_deref() {
         None | Some("lua") => Router::Lua,
         Some("llm") => Router::Llm,
@@ -214,7 +337,7 @@ fn prompt_settings(value: Value, targets: &[Target]) -> Result<Option<PromptSett
     if router != Router::Lua && catalog.is_empty() {
         return Err(err(format!("router = \"{}\" needs a `catalog` to choose from (prompts.catalog())", router.as_str())));
     }
-    let settings = PromptSettings { load, pick, default, router, router_model, catalog };
+    let settings = PromptSettings { load, pick, adapt, default, router, router_model, catalog };
     // Fail now rather than on the first prompt.
     settings.text(&settings.default).map_err(err)?;
     let names: Vec<String> = settings.catalog.iter().map(|(n, _)| n.clone()).collect();
@@ -520,9 +643,10 @@ pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn 
 }
 
 /// `gauntlet.models` entries are model ids, or `{ model, name?, server?,
-/// key?, params?, context?, parallel?, price? }` tables. An entry without its
-/// own `server` uses `gauntlet.server` and the top-level `key`, `params`,
-/// `context` and (unless it has its own) `price`. Without `gauntlet.models`,
+/// key?, params?, context?, parallel?, price?, tier?, thinks?, reasoning? }`
+/// tables. An entry without its own `server` uses `gauntlet.server` and the
+/// top-level `key`, `params`, `context` and (unless it has its own) `price`,
+/// `tier`, `thinks` and `reasoning`. Without `gauntlet.models`,
 /// the single target is `gauntlet.model`.
 fn targets(lua: &Lua, gauntlet: &Table) -> Result<Vec<Target>, Box<dyn std::error::Error>> {
     let server: String = gauntlet.get("server")?;
@@ -535,6 +659,7 @@ fn targets(lua: &Lua, gauntlet: &Table) -> Result<Vec<Target>, Box<dyn std::erro
         context: top.context,
         parallel: None,
         price: top.price.clone(),
+        traits: Traits::new(&top, &server),
     };
     let Some(models) = gauntlet.get::<Option<Table>>("models")? else {
         return Ok(vec![default(gauntlet.get("model")?)]);
@@ -546,10 +671,20 @@ fn targets(lua: &Lua, gauntlet: &Table) -> Result<Vec<Target>, Box<dyn std::erro
             Value::Table(t) => {
                 let model: String = t.get("model").map_err(|_| "gauntlet.models: entry is missing 'model'")?;
                 let name = t.get::<Option<String>>("name")?.unwrap_or_else(|| model.clone());
-                let own = endpoint(lua, &t, &format!("gauntlet.models '{name}'"))?;
+                let mut own = endpoint(lua, &t, &format!("gauntlet.models '{name}'"))?;
                 match t.get::<Option<String>>("server")? {
-                    Some(server) => Target { name, server, model, access: own.access, context: own.context, parallel: own.parallel, price: own.price },
-                    None => Target { name, parallel: own.parallel, price: own.price.or_else(|| top.price.clone()), ..default(model) },
+                    Some(server) => {
+                        let traits = Traits::new(&own, &server);
+                        Target { name, server, model, access: own.access, context: own.context, parallel: own.parallel, price: own.price, traits }
+                    }
+                    None => {
+                        own.access = top.access.clone();
+                        own.tier = own.tier.or(top.tier);
+                        own.thinks = own.thinks.or(top.thinks);
+                        own.reasoning = own.reasoning.or_else(|| top.reasoning.clone());
+                        let traits = Traits::new(&own, &server);
+                        Target { name, parallel: own.parallel, price: own.price.or_else(|| top.price.clone()), traits, ..default(model) }
+                    }
                 }
             }
             other => return Err(format!("gauntlet.models: expected string or table, got {}", other.type_name()).into()),
@@ -565,13 +700,44 @@ fn targets(lua: &Lua, gauntlet: &Table) -> Result<Vec<Target>, Box<dyn std::erro
     Ok(targets)
 }
 
-/// A target's (or the top level's) `key`, `params`, `context`, `parallel`
-/// and `price`.
+/// A target's (or the top level's) `key`, `params`, `context`, `parallel`,
+/// `price`, `tier`, `thinks` and `reasoning`.
 struct Endpoint {
     access: crate::client::Access,
     context: Option<u64>,
     parallel: Option<usize>,
     price: Option<Price>,
+    tier: Option<Tier>,
+    thinks: Option<bool>,
+    reasoning: Option<BTreeMap<String, Option<serde_json::Value>>>,
+}
+
+/// `reasoning`: false (no level can be set), or per level false
+/// (unsupported) or a table of request fields.
+fn reasoning_levels(lua: &Lua, value: Value, what: &str) -> Result<Option<BTreeMap<String, Option<serde_json::Value>>>, Box<dyn std::error::Error>> {
+    let all = crate::client::REASONING;
+    let t = match value {
+        Value::Nil => return Ok(None),
+        Value::Boolean(false) => return Ok(Some(all.into_iter().map(|l| (l.to_string(), None)).collect())),
+        Value::Table(t) => t,
+        _ => return Err(format!("{what}: `reasoning` must be false or a table like {{ off = false }} (the level itself is gauntlet.chat.reasoning)").into()),
+    };
+    let mut levels = BTreeMap::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let level = key.as_string().map(|s| s.to_string_lossy().to_string()).filter(|l| all.contains(&l.as_str()));
+        let Some(level) = level else { return Err(format!("{what}: `reasoning` keys are levels: {}", all.join(", ")).into()) };
+        let fields = match value {
+            Value::Boolean(false) => None,
+            v @ Value::Table(_) => match lua.from_value::<serde_json::Value>(v)? {
+                fields @ serde_json::Value::Object(_) => Some(fields),
+                _ => return Err(format!("{what}: `reasoning.{level}` must be a table of request fields, not a list").into()),
+            },
+            _ => return Err(format!("{what}: `reasoning.{level}` must be false or a table of request fields").into()),
+        };
+        levels.insert(level, fields);
+    }
+    Ok(Some(levels))
 }
 
 fn endpoint(lua: &Lua, t: &Table, what: &str) -> Result<Endpoint, Box<dyn std::error::Error>> {
@@ -596,7 +762,19 @@ fn endpoint(lua: &Lua, t: &Table, what: &str) -> Result<Endpoint, Box<dyn std::e
         Value::Table(p) => Some(Price::parse(&p, what)?),
         other => return Err(format!("{what}: `price` must be a table, got {}", other.type_name()).into()),
     };
-    Ok(Endpoint { access: crate::client::Access { key, params }, context: context.filter(|n| *n > 0), parallel, price })
+    let tier = match t.get::<Value>("tier")? {
+        Value::Nil => None,
+        Value::String(s) if s == "small" => Some(Tier::Small),
+        Value::String(s) if s == "large" => Some(Tier::Large),
+        _ => return Err(format!("{what}: `tier` must be \"small\" or \"large\"").into()),
+    };
+    let thinks = match t.get::<Value>("thinks")? {
+        Value::Nil => None,
+        Value::Boolean(b) => Some(b),
+        _ => return Err(format!("{what}: `thinks` must be true or false").into()),
+    };
+    let reasoning = reasoning_levels(lua, t.get("reasoning")?, what)?;
+    Ok(Endpoint { access: crate::client::Access { key, params }, context: context.filter(|n| *n > 0), parallel, price, tier, thinks, reasoning })
 }
 
 /// USD per million tokens (`price = { input, output, long? }`), for the
@@ -915,6 +1093,64 @@ mod tests {
         assert_eq!(load_str("reasoning-low", "gauntlet.chat = { reasoning = \"low\" }").unwrap().chat.reasoning.as_deref(), Some("low"));
         let e = load_str("reasoning-bad", "gauntlet.chat = { reasoning = \"medium\" }").err().unwrap();
         assert!(e.contains("gauntlet.chat.reasoning: reasoning must be"), "{e}");
+    }
+
+    #[test]
+    fn model_traits_parse_inherit_and_resolve() {
+        let cfg = load_str(
+            "traits",
+            r#"
+            gauntlet.thinks = false
+            gauntlet.models = {
+                "local",
+                { name = "big", model = "local-big", tier = "large", thinks = true },
+                { name = "claude", model = "c", server = "https://c/v1", reasoning = false },
+                { name = "gemini", model = "g", server = "https://g/v1", tier = "small",
+                  reasoning = { off = false, high = { thinking = { budget = 9 } } } },
+            }
+            "#,
+        )
+        .unwrap();
+        let [local, big, claude, gemini] = [0, 1, 2, 3].map(|i| cfg.targets[i].traits.clone());
+        // Defaults: local small, hosted large; only entries without a server inherit.
+        assert_eq!([&local, &big, &claude, &gemini].map(|t| t.tier), [Tier::Small, Tier::Large, Tier::Large, Tier::Small]);
+        assert_eq!([&local, &big, &claude, &gemini].map(|t| t.thinks), [false, true, true, true]);
+
+        assert_eq!(local.reasoning_fields("off"), Some(crate::client::reasoning_extra("off", true)));
+        assert_eq!(gemini.reasoning_fields("low"), Some(serde_json::json!({ "reasoning_effort": "low" })));
+        assert_eq!(gemini.reasoning_fields("high"), Some(serde_json::json!({ "thinking": { "budget": 9 } })));
+        assert_eq!((gemini.reasoning_fields("off"), claude.reasoning_fields("high")), (None, None));
+
+        // An unsupported level leaves the model at its default.
+        assert!(local.thinking(Some("high")) && !local.thinking(None) && !big.thinking(Some("off")));
+        assert!(gemini.thinking(Some("off")) && claude.thinking(Some("off")));
+        assert_eq!((gemini.effective(Some("off")), gemini.effective(Some("low"))), (None, Some("low")));
+        assert_eq!(gemini.unsupported("gemini", "low"), None);
+        assert!(gemini.unsupported("gemini", "off").unwrap().contains("it supports low, high"));
+        // e in the Team view cycles the supported levels only.
+        assert_eq!([None, Some("low"), Some("high"), Some("off")].map(|l| gemini.next_level(l)), [Some("low"), Some("high"), None, Some("low")]);
+        assert_eq!((claude.level_label("high"), local.level_label("high")), ("high n/a".to_string(), "high".to_string()));
+
+        // Traits alone don't make tasks run again.
+        let mut other = cfg.targets[0].clone();
+        other.traits.tier = Tier::Large;
+        assert!(other != cfg.targets[0] && other.same_for_tasks(&cfg.targets[0]));
+        assert!(!cfg.targets[1].same_for_tasks(&cfg.targets[0]));
+
+        for (i, (body, wanted)) in [
+            ("gauntlet.tier = 'huge'", "`tier` must be"),
+            ("gauntlet.thinks = 'no'", "`thinks` must be"),
+            ("gauntlet.reasoning = 'low'", "gauntlet.chat.reasoning"),
+            ("gauntlet.reasoning = { medium = {} }", "keys are levels"),
+            ("gauntlet.reasoning = { low = true }", "`reasoning.low` must be"),
+            ("gauntlet.reasoning = { low = { 1 } }", "not a list"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let e = load_str(&format!("traits-bad-{i}"), body).err().unwrap_or_default();
+            assert!(e.contains(wanted), "{body}: {e}");
+        }
     }
 
     #[test]

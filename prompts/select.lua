@@ -5,8 +5,10 @@
 -- else gauntlet.prompts.default).
 --
 -- ctx: text (the prompt), mode ("manual" | "auto" | "plan", nil without the
--- agent), model (target name), local_model (not a hosted API),
--- context_size (or nil), turn (user prompts so far, this one included),
+-- agent), model (target name), tier ("small" | "large", the model's
+-- `tier`), thinking (whether it thinks at the current reasoning level),
+-- reasoning (that level, nil for its default), local_model (not a hosted
+-- API), context_size (or nil), turn (user prompts so far, this one included),
 -- previous (the last pick's names, or nil), can_route (a router would answer
 -- a nil), routed (the router's choice, when it has answered).
 --
@@ -16,12 +18,25 @@
 -- The everyday prompt for the mode and model.
 local function base(ctx)
     if not ctx.mode then return "concise" end
-    return ctx.local_model and "agent-small-model" or "agent-default"
+    local small = ctx.local_model
+    if ctx.tier then small = ctx.tier == "small" end
+    return small and "agent-small-model" or "agent-default"
+end
+
+local BASES = { ["agent-small-model"] = true, ["agent-default"] = true }
+
+-- The previous pick with its base swapped for the current model's.
+local function rebase(ctx, names)
+    local out = {}
+    for i, n in ipairs(names) do out[i] = BASES[n] and ctx.mode and base(ctx) or n end
+    return out
 end
 
 -- Plan mode can't run anything, so its prompts stand alone; elsewhere a
 -- specialist adds to the base.
 local function with(ctx, specialist)
+    -- A base prompt (from a router that found no style): the mode's own.
+    if BASES[specialist] then return { ctx.mode == "plan" and "planner" or base(ctx) } end
     if ctx.mode == "plan" or specialist == base(ctx) then return { specialist } end
     return { base(ctx), specialist }
 end
@@ -51,7 +66,7 @@ return function(ctx)
     local t = ctx.text:lower():gsub("^%s+", "")
 
     -- "ok, go on" keeps the working style of the request it answers.
-    if ctx.previous and #t < 40 and any(t, FOLLOW_UP) then return ctx.previous end
+    if ctx.previous and #t < 40 and any(t, FOLLOW_UP) then return rebase(ctx, ctx.previous) end
 
     -- A plain chat has no tools; keep it short.
     if not ctx.mode then return { "concise" } end

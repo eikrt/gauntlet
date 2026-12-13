@@ -383,6 +383,32 @@ impl Chat {
         }
     }
 
+    /// The latest request's error, if it failed.
+    pub fn last_error(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Assistant { error, .. } => Some(error.as_deref()),
+            _ => None,
+        })?
+    }
+
+    fn last_outcome(&self) -> Option<&Outcome> {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Assistant { outcome, .. } => Some(outcome.as_ref()),
+            _ => None,
+        });
+        last.flatten()
+    }
+
+    /// Whether the latest reply was cut off at the token limit.
+    pub fn last_cut(&self) -> bool {
+        self.last_outcome().is_some_and(|o| o.finish == "length")
+    }
+
+    /// Whether the latest reply had neither text nor tool calls.
+    pub fn last_silent(&self) -> bool {
+        self.last_outcome().is_some_and(|o| o.content.trim().is_empty() && o.tool_calls.is_empty())
+    }
+
     /// A tool call is waiting for y/a/n.
     pub fn awaiting_approval(&self) -> bool {
         self.entries.iter().any(|e| matches!(e, Entry::Tool(ToolEntry { status: ToolStatus::Approval(_), .. })))

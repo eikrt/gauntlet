@@ -25,7 +25,9 @@ impl App {
     pub(super) fn form_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(mut form) = self.form.take() else { return false };
-        let count = form.spec.fields.len();
+        // The fields that apply right now (`when`), as rows for ↑/↓.
+        let rows: Vec<usize> = (0..form.spec.fields.len()).filter(|i| form.spec.visible(*i)).collect();
+        let row = rows.iter().position(|i| *i == form.sel).unwrap_or(0);
         let field = &mut form.spec.fields[form.sel];
         let mut typed = String::new();
         match key.code {
@@ -40,8 +42,8 @@ impl App {
                 }
                 return false;
             }
-            KeyCode::Down | KeyCode::Tab => form.sel = (form.sel + 1) % count,
-            KeyCode::Up | KeyCode::BackTab => form.sel = (form.sel + count - 1) % count,
+            KeyCode::Down | KeyCode::Tab => form.sel = rows[(row + 1) % rows.len()],
+            KeyCode::Up | KeyCode::BackTab => form.sel = rows[(row + rows.len() - 1) % rows.len()],
             // Choices wrap around; numbers stop at their limits.
             KeyCode::Right | KeyCode::Char('+') if !field.choices.is_empty() => field.value = (field.value + 1) % (field.max + 1),
             KeyCode::Left | KeyCode::Char('-') if !field.choices.is_empty() => field.value = (field.value + field.max) % (field.max + 1),
@@ -80,14 +82,17 @@ impl App {
         let hint_width = fields.iter().map(|f| f.hint.chars().count()).max().unwrap_or(0);
         let row = 2 + label_width + 2 + value_width + 4 + 2 + hint_width + 4;
         let width = area.width.saturating_sub(4).min(row.max(72) as u16);
+        // Sized for all fields, so it doesn't jump when a choice hides some.
         let height = (fields.len() as u16 + 4).min(area.height);
         let popup = Rect { x: area.x + (area.width - width) / 2, y: area.y + area.height.saturating_sub(height) / 2, width, height };
 
         // More fields than fit: scroll so the selected one stays visible.
         let visible = (height as usize).saturating_sub(4).max(1);
-        let first = form.sel.saturating_sub(visible - 1);
+        let shown: Vec<_> = fields.iter().enumerate().filter(|(n, _)| form.spec.visible(*n)).collect();
+        let row = shown.iter().position(|(n, _)| *n == form.sel).unwrap_or(0);
+        let first = row.saturating_sub(visible - 1);
         let mut lines = vec![Line::default()];
-        for (n, f) in fields.iter().enumerate().skip(first).take(visible) {
+        for &(n, f) in shown.iter().skip(first).take(visible) {
             let selected = n == form.sel;
             let marker = if selected { "▶ " } else { "  " };
             let value = format!("◀ {:^value_width$} ▶", f.shown());
@@ -101,8 +106,8 @@ impl App {
             lines.push(Line::from(spans));
         }
         let mut title = format!(" {} ", form.spec.title);
-        if visible < fields.len() {
-            title.push_str(&format!("({}/{}) ", form.sel + 1, fields.len()));
+        if visible < shown.len() {
+            title.push_str(&format!("({}/{}) ", row + 1, shown.len()));
         }
         let block = Block::bordered()
             .title(Line::from(title).bold())

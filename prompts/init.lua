@@ -72,4 +72,19 @@ function M.catalog(names)
     return out
 end
 
+-- Prompts to add for the model (gauntlet.prompts.adapt), called for every
+-- request of the chat and of background agents, so a new model or reasoning
+-- level counts from the next turn on. ctx: model, tier ("small" | "large"),
+-- thinking (whether it thinks at this level), reasoning (the level, or nil),
+-- mode (nil in a plain chat), background (an agent, whose role text comes
+-- from a module). In the chat, select.lua has already chosen the tier's prompt.
+function M.adapt(ctx)
+    local add = {}
+    -- These are about making changes; a plain chat and plan mode make none.
+    if not ctx.mode or ctx.mode == "plan" then return add end
+    if ctx.background and ctx.tier == "small" then add[#add + 1] = "agent-small-model" end
+    if not ctx.thinking then add[#add + 1] = "no-thinking" end
+    return add
+end
+
 return M

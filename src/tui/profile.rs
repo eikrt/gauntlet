@@ -125,8 +125,8 @@ impl App {
         let target = &self.config.targets[self.target];
         let ctx = lua.create_table()?;
         ctx.set("text", text)?;
-        ctx.set("mode", self.workspace.as_ref().map(|_| format!("{:?}", self.mode).to_lowercase()))?;
-        ctx.set("model", target.name.as_str())?;
+        ctx.set("mode", self.mode_name())?;
+        config::model_ctx(&ctx, target, self.chat_reasoning())?;
         ctx.set("local_model", client::has_props(&target.server, &target.access))?;
         ctx.set("context_size", self.context_size(self.target))?;
         let asked = self.chat.messages.iter().filter(|m| m["role"] == "user").count();
@@ -152,6 +152,39 @@ impl App {
                 None
             }
         }
+    }
+
+    /// The text `gauntlet.prompts.adapt` adds for a model, beside the `used`
+    /// prompts. A failure is shown once and adds nothing.
+    pub(super) fn adaptation(&mut self, target: usize, level: Option<&str>, mode: Option<&str>, background: bool, used: &[String]) -> Option<String> {
+        let settings = self.config.prompts.as_ref()?;
+        let names = settings.adaptations(&self.config.lua, &self.config.targets[target], level, mode, background, used);
+        match names.and_then(|names| settings.text(&names)) {
+            Ok(text) => Some(text).filter(|t| !t.is_empty()),
+            Err(e) => {
+                if self.adapt_error.as_ref() != Some(&e) {
+                    self.chat.info(format!("gauntlet.prompts: {e}"));
+                    self.adapt_error = Some(e);
+                }
+                None
+            }
+        }
+    }
+
+    /// The chat's `adaptation`: only beside an automatic or pinned prompt;
+    /// `/system` and `gauntlet.chat.system` are sent as written.
+    pub(super) fn chat_adaptation(&mut self) -> Option<String> {
+        if self.chat.system_override.is_some() {
+            return None;
+        }
+        let used = self.chat.profile.as_ref()?.names.clone();
+        let (level, mode) = (self.chat_reasoning().map(str::to_string), self.mode_name());
+        self.adaptation(self.target, level.as_deref(), mode.as_deref(), false, &used)
+    }
+
+    /// The agent mode as Lua sees it; `None` in a plain chat.
+    fn mode_name(&self) -> Option<String> {
+        self.workspace.as_ref().map(|_| format!("{:?}", self.mode).to_lowercase())
     }
 
     /// Load `names` into a profile; a prompt that won't load is shown and
@@ -295,12 +328,23 @@ impl App {
     /// mode gets its planner from the next turn on. A router's choice is
     /// kept, recombined for the new mode.
     pub(super) fn repick_profile(&mut self) {
+        self.repick(None);
+    }
+
+    /// The chat's model or reasoning level changed: choose again as for a new
+    /// mode, but a follow-up ("ok, go on") keeps the style it continued.
+    pub(super) fn model_changed(&mut self) {
+        let previous = self.chat.profile.as_ref().map(|p| p.names.clone());
+        self.repick(previous.as_deref());
+    }
+
+    fn repick(&mut self, previous: Option<&[String]>) {
         let Some(profile) = self.chat.profile.clone() else { return };
         if self.chat.pinned.is_some() {
             return;
         }
         let routed = (profile.source == "router" || profile.source == "dmodel").then(|| profile.names.last().cloned()).flatten();
-        let names = match self.run_pick(&profile.prompt, routed.as_deref(), false, None) {
+        let names = match self.run_pick(&profile.prompt, routed.as_deref(), false, previous) {
             Some(names) => names,
             None => return,
         };
@@ -321,7 +365,22 @@ impl App {
                     Some(p) => format!("{} ({})", p.names.join(" + "), p.source),
                     None => "none yet (chosen when you send a prompt)".into(),
                 };
-                let mut lines = vec![format!("prompt: {current}"), format!("router: {}", settings.router.as_str())];
+                let target = &self.config.targets[self.target];
+                let (level, mode) = (self.chat_reasoning(), self.mode_name());
+                let used = self.chat.profile.as_ref().map(|p| p.names.clone()).unwrap_or_default();
+                let thinking = if target.traits.thinking(level) { "thinking" } else { "not thinking" };
+                let mut lines = vec![
+                    format!("prompt: {current}"),
+                    format!("model: {} ({} tier, {thinking})", target.name, target.traits.tier.as_str()),
+                    format!("router: {}", settings.router.as_str()),
+                ];
+                if self.chat.profile.is_some() && self.chat.system_override.is_none() {
+                    match settings.adaptations(&self.config.lua, target, level, mode.as_deref(), false, &used) {
+                        Ok(names) if names.is_empty() => {}
+                        Ok(names) => lines.insert(2, format!("added for the model: {}", names.join(" + "))),
+                        Err(e) => lines.insert(2, e),
+                    }
+                }
                 if self.chat.pinned.is_some() {
                     lines.push("pinned: /prompt auto goes back to automatic".into());
                 }
@@ -416,6 +475,47 @@ mod tests {
         // `/system -` clears the override, so the profile is back.
         chat.system_override = None;
         assert_eq!(user_system(&chat, &settings).as_deref(), Some("picked"));
+    }
+
+    /// A follow-up and a routed base prompt both move to the new model's base.
+    #[test]
+    fn default_rules_follow_the_tier() {
+        let lua = mlua::Lua::new();
+        let pick: mlua::Function = lua.load(include_str!("../../prompts/select.lua")).eval().unwrap();
+        let run = |fields: &str| pick.call::<Option<Vec<String>>>(lua.load(format!("return {{ {fields} }}")).eval::<mlua::Table>().unwrap()).unwrap();
+        // The tier wins over local_model, which is only for callers without one.
+        assert_eq!(run("text = 'x', mode = 'auto', tier = 'large', local_model = true"), names(&["agent-default"]));
+        assert_eq!(run("text = 'x', mode = 'auto', tier = 'small', local_model = false"), names(&["agent-small-model"]));
+        assert_eq!(run("text = 'ok, go on', mode = 'auto', tier = 'small', previous = { 'agent-default', 'tdd' }"), names(&["agent-small-model", "tdd"]));
+        assert_eq!(run("text = 'x', mode = 'auto', tier = 'large', routed = 'agent-small-model'"), names(&["agent-default"]));
+        assert_eq!(run("text = 'x', mode = 'plan', tier = 'large', routed = 'agent-small-model'"), names(&["planner"]));
+    }
+
+    /// The shipped config's `adapt`, through the real loader.
+    #[test]
+    fn shipped_prompts_adapt_to_the_model() {
+        let dir = std::env::temp_dir().join(format!("gauntlet-adapt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::setup::create(&dir).unwrap();
+        crate::permissions::trust_all_for_tests();
+        let config = config::load(&dir.join("gauntlet.lua")).unwrap();
+        let settings = config.prompts.as_ref().unwrap();
+        let adapt = |model: &str, level: Option<&str>, mode: Option<&str>, background: bool, used: &[&str]| {
+            let target = config.targets.iter().find(|t| t.name == model).unwrap();
+            let used: Vec<String> = used.iter().map(|s| s.to_string()).collect();
+            let added = settings.adaptations(&config.lua, target, level, mode, background, &used).unwrap();
+            settings.text(&added).unwrap();
+            added.join("+")
+        };
+        let auto = Some("auto");
+        assert_eq!(adapt("qwen4-35b-a3b", None, auto, false, &["agent-small-model"]), "");
+        assert_eq!(adapt("qwen4-35b-a3b", Some("off"), auto, false, &["agent-small-model"]), "no-thinking");
+        assert_eq!(adapt("qwen4-35b-a3b", Some("off"), auto, true, &[]), "agent-small-model+no-thinking");
+        assert_eq!(adapt("qwen4-35b-a3b", Some("off"), None, false, &["concise"]), "");
+        assert_eq!(adapt("opus-5.5", Some("off"), auto, true, &[]), "", "it can't be turned off");
+        assert_eq!(adapt("haiku-4.5", Some("high"), auto, true, &[]), "agent-small-model+no-thinking", "the level isn't sent");
+        assert_eq!(adapt("haiku-4.5", None, Some("plan"), true, &[]), "", "plan mode changes nothing, and its tools are read-only");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Runs prompts/select.lua (the default rules) on a context.
