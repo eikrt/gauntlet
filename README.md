@@ -96,7 +96,7 @@ next reply.
 
 Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
 picker; type to filter, enter picks), `/system
-[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
+[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/init-sandbox`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
 from `gauntlet.chat = { system, max_tokens, temperature = 0.7,
 max_turns, auto_compact = 0.8, reasoning, tools }` (`max_tokens`: the longest reply, thinking included; unset, it's the
 server's context size (`n_ctx`) on a local server and 4096 on hosted APIs; `max_turns`: requests per prompt, 50 with the agent, 8 without;
@@ -343,7 +343,7 @@ Actions take effect, in order, when `run` returns:
 | `app.models` | the `gauntlet.models` names; `app.agents[i].model` is each agent's |
 | `app.stop(name)` / `app.dismiss()` | stop one (or, with `nil`, all) background agents / stop and remove them all |
 | `app.resume(name)` | resume one background agent (stopped, or paused at `max_turns`), or with `nil` every stopped one (like r in the Team view) |
-| `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } }, submit = function(values) }` | show a popup of number and choice fields (←→ change, typing searches a choice field's options); enter calls `submit` with `{ name = value, … }` (a number, or the chosen string), esc cancels; a field with `when = { <choice field> = <option> }` is shown and submitted only while that option is chosen |
+| `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } or { name, choices = { … }, value?, label?, hint? } or { name, text = "…", label?, hint? } }, submit = function(values) }` | show a popup of number, choice and text fields (←→ change, typing searches a choice field's options or edits a text field, ctrl+u clears it); enter calls `submit` with `{ name = value, … }` (a number, the chosen string, or the text), esc cancels; a field with `when = { <choice field> = <option> }` is shown and submitted only while that option is chosen |
 
 `app.spawn` also takes `max_tokens` (the longest reply, thinking included;
 default `gauntlet.chat.max_tokens` or, unset, the model's default as for the chat) and a directory of its own: `root`, with
@@ -732,6 +732,20 @@ refused rather than run with less protection than configured (unless `sandbox =
 false`). Not restricted: reading files (unless you set `reads = "project"` or
 `isolate`), UDP, and TCP (unless you set `network`). Manual mode, where you see every command first, is still
 the safest.
+
+### Setting up the sandbox (`/init-sandbox`)
+
+`/init-sandbox` opens a form with the sandbox settings below, starting from the
+current ones: the backend (its hint shows which ones work on this machine),
+`isolate` and `review`, `reads`, `network` (with the ports or hosts), and
+`writable`, `hide`, `keep_env` and `limits` as text (comma-separated lists;
+`off` turns a limit off). Enter saves them for **this directory**, as
+`sandbox.lua` next to its saved sessions (outside the project, so the agent
+can't loosen its own sandbox), and applies them. They're applied after
+`gauntlet.lua` for every later session started here; a session's `/config`
+still overrides them. If the config rejects a combination (e.g. a port list
+with podman), the form stays open with the reason and nothing changes.
+`/init-sandbox reset` removes the file.
 
 ### Sandbox backends: Landlock, Podman, micro-VM
 

@@ -413,13 +413,15 @@ pub struct Config {
 
 /// Execute a Lua config file and collect its settings and tasks.
 pub fn load(path: &Path) -> Result<Config, Box<dyn std::error::Error>> {
-    load_with(path, None)
+    load_with(path, &[])
 }
 
-/// `load`, plus a session config (`/config`): a Lua file that runs right
-/// after the config script, so whatever it sets in `gauntlet` overrides the
-/// config for that session. It can't register tasks. A missing file is fine.
-pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn std::error::Error>> {
+/// `load`, plus override files: Lua that runs right after the config script,
+/// in order, so whatever they set in `gauntlet` overrides the config. The TUI
+/// passes the directory's sandbox settings (`/init-sandbox`) and then the
+/// session config (`/config`). They can't register tasks. Missing files are
+/// skipped.
+pub fn load_with(path: &Path, overrides: &[&Path]) -> Result<Config, Box<dyn std::error::Error>> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {e}", path.display()))?;
     // API keys (`key = "VAR"`) may come from a `.env` next to the config, or
@@ -522,17 +524,16 @@ pub fn load_with(path: &Path, session: Option<&Path>) -> Result<Config, Box<dyn 
     }
 
     lua.load(&*source).set_name(chunk_name.clone()).exec()?;
-    if let Some(session) = session.filter(|p| p.exists()) {
-        let code = std::fs::read_to_string(session)
-            .map_err(|e| format!("cannot read session config {}: {e}", session.display()))?;
+    for file in overrides.iter().filter(|p| p.exists()) {
+        let code = std::fs::read_to_string(file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
         // Tasks belong in the config (their fingerprints point at its lines).
         let globals = lua.globals();
         let task = globals.get::<Value>("task")?;
         let refuse = lua.create_function(|_, _: mlua::MultiValue| -> mlua::Result<()> {
-            Err(mlua::Error::runtime("task() belongs in the config file, not the session config"))
+            Err(mlua::Error::runtime("task() belongs in the config file, not the session config or sandbox.lua"))
         })?;
         globals.set("task", refuse)?;
-        let result = lua.load(code).set_name(format!("@{}", session.display())).exec();
+        let result = lua.load(code).set_name(format!("@{}", file.display())).exec();
         globals.set("task", task)?;
         result?;
     }
@@ -1333,7 +1334,7 @@ mod session_config_tests {
         );
         let base = load(&d.join("gauntlet.lua")).unwrap();
         assert_eq!((base.chat.temperature, base.editor.clone()), (0.7, vec!["vim".to_string()]));
-        let cfg = load_with(&d.join("gauntlet.lua"), Some(&d.join("session.lua"))).unwrap();
+        let cfg = load_with(&d.join("gauntlet.lua"), &[&d.join("session.lua")]).unwrap();
         assert_eq!(cfg.chat.temperature, 0.1);
         // Values it doesn't touch stay.
         assert_eq!(cfg.chat.system.as_deref(), Some("base"));
@@ -1341,23 +1342,23 @@ mod session_config_tests {
         let architect: String = cfg.lua.load("return gauntlet.team_models.architect").eval().unwrap();
         assert_eq!(architect, "b");
         // A missing session config is fine.
-        assert!(load_with(&d.join("gauntlet.lua"), Some(&d.join("nope.lua"))).is_ok());
+        assert!(load_with(&d.join("gauntlet.lua"), &[&d.join("nope.lua")]).is_ok());
     }
 
     #[test]
     fn session_config_errors_name_it_and_tasks_are_refused() {
         let d = dir("errors", "task(\"t\", { prompt = \"hi\" })", "gauntlet.chat = gauntlet.chat or {}\ngauntlet.chat.temperature = = 1");
-        let err = load_with(&d.join("gauntlet.lua"), Some(&d.join("session.lua"))).err().unwrap().to_string();
+        let err = load_with(&d.join("gauntlet.lua"), &[&d.join("session.lua")]).err().unwrap().to_string();
         assert!(err.contains("session.lua:2"), "{err}");
 
         std::fs::write(d.join("session.lua"), "task(\"x\", { prompt = \"hi\" })").unwrap();
-        let err = load_with(&d.join("gauntlet.lua"), Some(&d.join("session.lua"))).err().unwrap().to_string();
+        let err = load_with(&d.join("gauntlet.lua"), &[&d.join("session.lua")]).err().unwrap().to_string();
         assert!(err.contains("task() belongs in the config file"), "{err}");
         // The config's own task() still works afterwards (it's restored).
         assert_eq!(load(&d.join("gauntlet.lua")).unwrap().tasks.len(), 1);
 
         std::fs::write(d.join("session.lua"), "gauntlet.editor = \"  \"").unwrap();
-        let err = load_with(&d.join("gauntlet.lua"), Some(&d.join("session.lua"))).err().unwrap().to_string();
+        let err = load_with(&d.join("gauntlet.lua"), &[&d.join("session.lua")]).err().unwrap().to_string();
         assert!(err.contains("gauntlet.editor is empty"), "{err}");
     }
 }

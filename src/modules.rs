@@ -151,15 +151,24 @@ fn lua_error(e: &mlua::Error) -> String {
     e.to_string().lines().next().unwrap_or("").trim_start_matches("runtime error: ").to_string()
 }
 
-/// A form a module shows with `app.form`: number fields the user adjusts,
-/// and the Lua function called with `{ name = value, ... }` on submit.
+/// A form a module shows with `app.form` (or a built-in command, `Submit`):
+/// number, choice and text fields the user adjusts, and what gets
+/// `{ name = value, ... }` on submit.
 #[derive(Debug, Clone)]
 pub struct FormSpec {
     pub title: String,
     pub fields: Vec<FormField>,
-    submit: Function,
-    /// The Lua instance `submit` lives in (a config reload replaces the app's).
-    lua: Lua,
+    pub submit: Submit,
+}
+
+/// Who handles a submitted form.
+#[derive(Debug, Clone)]
+pub enum Submit {
+    /// A module's Lua function, in the Lua instance it lives in (a config
+    /// reload replaces the app's).
+    Lua { func: Function, lua: Lua },
+    /// `/init-sandbox`, handled by the app.
+    Sandbox,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,13 +183,44 @@ pub struct FormField {
     pub hint: String,
     /// A choice field's options (empty for a number field).
     pub choices: Vec<String>,
+    /// A text field's text (`None` for number and choice fields).
+    pub text: Option<String>,
     /// Only shown (and submitted) while the named choice field has this option.
     pub when: Option<(String, String)>,
 }
 
 impl FormField {
-    /// The value as shown: the number, or the chosen option.
+    /// A number field.
+    pub fn number(name: &str, label: &str, value: i64, min: i64, max: i64, hint: &str) -> FormField {
+        let (name, label, hint) = (name.to_string(), label.to_string(), hint.to_string());
+        FormField { name, label, value: value.clamp(min, max), min, max, hint, choices: Vec::new(), text: None, when: None }
+    }
+
+    /// A choice field, set to `value` (the first option if it isn't one).
+    pub fn choice(name: &str, label: &str, choices: &[&str], value: &str, hint: &str) -> FormField {
+        let value = choices.iter().position(|c| *c == value).unwrap_or(0) as i64;
+        let choices: Vec<String> = choices.iter().map(|c| c.to_string()).collect();
+        let max = choices.len() as i64 - 1;
+        FormField { name: name.into(), label: label.into(), value, min: 0, max, hint: hint.into(), choices, text: None, when: None }
+    }
+
+    /// A text field.
+    pub fn text(name: &str, label: &str, text: &str, hint: &str) -> FormField {
+        let (name, label, hint) = (name.to_string(), label.to_string(), hint.to_string());
+        FormField { name, label, value: 0, min: 0, max: 0, hint, choices: Vec::new(), text: Some(text.to_string()), when: None }
+    }
+
+    /// Only shown while choice field `field` has `option`.
+    pub fn when(mut self, field: &str, option: &str) -> FormField {
+        self.when = Some((field.to_string(), option.to_string()));
+        self
+    }
+
+    /// The value as shown: the number, the chosen option, or the text.
     pub fn shown(&self) -> String {
+        if let Some(text) = &self.text {
+            return text.clone();
+        }
         match self.choices.get(self.value as usize) {
             Some(choice) => choice.clone(),
             None => self.value.to_string(),
@@ -196,24 +236,39 @@ impl PartialEq for FormSpec {
 
 impl FormSpec {
     /// Whether field `i` applies, given the others' current values (`when`).
+    /// A field whose controlling field is hidden is hidden too.
     pub fn visible(&self, i: usize) -> bool {
-        self.fields[i].when.as_ref().is_none_or(|(name, value)| self.fields.iter().any(|f| f.name == *name && f.shown() == *value))
+        self.visible_depth(i, 0)
+    }
+
+    fn visible_depth(&self, i: usize, depth: usize) -> bool {
+        let Some((name, value)) = &self.fields[i].when else { return true };
+        depth < self.fields.len()
+            && self.fields.iter().enumerate().any(|(j, f)| f.name == *name && f.shown() == *value && self.visible_depth(j, depth + 1))
+    }
+
+    /// The value of a field that applies right now (as shown).
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.fields.iter().enumerate().find(|(i, f)| f.name == name && self.visible(*i)).map(|(_, f)| f.shown())
     }
 
     /// Call the module's `submit` with the current values. Actions it queues
-    /// are picked up by the event loop like a tool handler's.
+    /// are picked up by the event loop like a tool handler's. Built-in forms
+    /// are submitted by the app instead (`Submit`).
     pub fn submit(&self) -> Result<(), String> {
-        let values = self.lua.create_table().map_err(|e| e.to_string())?;
+        let Submit::Lua { func, lua } = &self.submit else { return Err("a built-in form".into()) };
+        let values = lua.create_table().map_err(|e| e.to_string())?;
         for f in self.fields.iter().enumerate().filter(|(i, _)| self.visible(*i)).map(|(_, f)| f) {
-            let set = if f.choices.is_empty() { values.set(f.name.as_str(), f.value) } else { values.set(f.name.as_str(), f.shown()) };
+            let set = if f.choices.is_empty() && f.text.is_none() { values.set(f.name.as_str(), f.value) } else { values.set(f.name.as_str(), f.shown()) };
             set.map_err(|e| e.to_string())?;
         }
-        self.submit.call::<()>(values).map_err(|e| e.to_string().lines().next().unwrap_or("").trim_start_matches("runtime error: ").to_string())
+        func.call::<()>(values).map_err(|e| e.to_string().lines().next().unwrap_or("").trim_start_matches("runtime error: ").to_string())
     }
 }
 
 /// `app.form { title, fields = { { name, label?, value?, min?, max?, hint? } |
-/// { name, choices = { ... }, value? (a choice), label?, hint? } }, submit = function(values) end }`.
+/// { name, choices = { ... }, value? (a choice), label?, hint? } |
+/// { name, text = "default", label?, hint? } }, submit = function(values) end }`.
 /// `when = { <choice field> = <option> }` hides a field unless that option is chosen.
 fn form_spec(lua: &Lua, spec: Table) -> mlua::Result<Action> {
     let err = |msg: &str| mlua::Error::runtime(format!("app.form: {msg}"));
@@ -225,24 +280,29 @@ fn form_spec(lua: &Lua, spec: Table) -> mlua::Result<Action> {
         let label = f.get::<Option<String>>("label")?.unwrap_or_else(|| name.clone());
         let hint = f.get::<Option<String>>("hint")?.unwrap_or_default();
         let choices = f.get::<Option<Vec<String>>>("choices")?.unwrap_or_default();
+        let text = f.get::<Option<String>>("text")?;
         let when = f.get::<Option<Table>>("when")?.map(|w| w.pairs::<String, String>().next().unwrap_or_else(|| Err(err("`when` is { <field> = <option> }")))).transpose()?;
+        if text.is_some() {
+            fields.push(FormField { name, label, value: 0, min: 0, max: 0, hint, choices: Vec::new(), text, when });
+            continue;
+        }
         if !choices.is_empty() {
             // A choice: the value is the option's index (the first if not given or unknown).
             let value = f.get::<Option<String>>("value")?.and_then(|v| choices.iter().position(|c| *c == v)).unwrap_or(0) as i64;
             let max = choices.len() as i64 - 1;
-            fields.push(FormField { name, label, value, min: 0, max, hint, choices, when });
+            fields.push(FormField { name, label, value, min: 0, max, hint, choices, text, when });
             continue;
         }
         let min = f.get::<Option<i64>>("min")?.unwrap_or(0);
         let max = f.get::<Option<i64>>("max")?.unwrap_or(99).max(min);
         let value = f.get::<Option<i64>>("value")?.unwrap_or(min).clamp(min, max);
-        fields.push(FormField { name, label, value, min, max, hint, choices, when });
+        fields.push(FormField { name, label, value, min, max, hint, choices, text, when });
     }
     if fields.is_empty() {
         return Err(err("needs at least one field"));
     }
     let title = spec.get::<Option<String>>("title")?.unwrap_or_default();
-    Ok(Action::Form(Box::new(FormSpec { title, fields, submit, lua: lua.clone() })))
+    Ok(Action::Form(Box::new(FormSpec { title, fields, submit: Submit::Lua { func: submit, lua: lua.clone() } })))
 }
 
 /// One column of a `gauntlet.board`.
@@ -365,7 +425,7 @@ pub fn take_actions() -> Vec<Action> {
 /// Built-in command names a module can't take.
 const RESERVED: &[&str] = &[
     "help", "?", "clear", "new", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
-    "compact", "memory", "remember", "tasks", "usage", "config", "reload", "reasoning", "modules", "diff", "apply", "discard", "quit", "exit", "q",
+    "compact", "memory", "remember", "tasks", "usage", "config", "init-sandbox", "reload", "reasoning", "modules", "diff", "apply", "discard", "quit", "exit", "q",
 ];
 
 /// Add `gauntlet.command`, `exec`, `wake`, `post` and `json`; commands land

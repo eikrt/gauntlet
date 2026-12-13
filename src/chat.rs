@@ -43,6 +43,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tasks", "open the tasks view (ctrl+t cycles the views)"),
     ("/usage", "token usage per conversation, agent, task and model"),
     ("/config", "edit this session's config overrides in gauntlet.editor"),
+    ("/init-sandbox", "set up the agent's sandbox for this directory (a form; reset removes it)"),
     ("/modules", "list modules, what they may do, and which wait for approval"),
     ("/reload", "reload the config"),
     ("/diff [path]", "the agent's pending changes (review = true)"),

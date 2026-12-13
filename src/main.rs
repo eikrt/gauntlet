@@ -74,7 +74,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => setup::default_config()?,
     };
 
-    let config = config::load(&config_path)?;
+    // The TUI also applies this directory's sandbox settings (/init-sandbox);
+    // --plain runs tasks only, which never use the agent.
+    let sandbox = (!plain)
+        .then(|| std::env::current_dir().and_then(|d| d.canonicalize()).ok())
+        .flatten()
+        .and_then(|cwd| session::dir(&cwd))
+        .map(|dir| session::sandbox_config(&dir));
+    let config = match &sandbox {
+        Some(file) => config::load_with(&config_path, &[file]),
+        None => config::load(&config_path),
+    }?;
 
     if plain {
         let all_ok = run_plain(&config_path, &config)?;

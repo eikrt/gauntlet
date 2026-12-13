@@ -27,6 +27,7 @@ mod form;
 mod profile;
 mod picker;
 mod review;
+mod sandbox;
 mod settings;
 
 use settings::terminal_extras;
@@ -503,6 +504,9 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
     if let Some(agent) = &config.agent {
         welcome += &format!("\nagent in {} · read, write, edit, bash, ask_user · shift+tab: manual → auto → plan · /undo reverts the last change", agent.root.display());
         welcome += &format!("\n{}", agent.bash_policy().describe());
+        if sessions.as_deref().is_some_and(|d| session::sandbox_config(d).exists()) {
+            welcome += " (this directory's /init-sandbox settings applied)";
+        }
     }
     let waiting: Vec<String> = config.modules.iter().filter(|m| !m.approved).filter_map(|m| m.file.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
     if !waiting.is_empty() {
@@ -657,6 +661,10 @@ impl App {
                 continue;
             }
             let key = match event::read()? {
+                Event::Paste(text) if self.form.is_some() => {
+                    self.form_paste(&text);
+                    continue;
+                }
                 Event::Paste(text) if self.view == View::Chat && self.asking() => {
                     if let Some(dialog) = self.ask_dialog() {
                         dialog.paste(&text);
@@ -1169,6 +1177,7 @@ impl App {
             "tasks" => self.view = View::Tasks,
             "usage" => self.view = View::Usage,
             "config" => self.open_config(),
+            "init-sandbox" => self.init_sandbox(arg),
             "diff" | "apply" | "discard" => self.review_command(name, arg),
             "reload" => match self.reload() {
                 Ok(()) => self.chat.info("config reloaded"),
@@ -1872,7 +1881,9 @@ impl App {
     fn reload(&mut self) -> Result<(), String> {
         let session = self.session_config();
         self.watch.session_mtime = session.as_deref().and_then(mtime);
-        let new = match config::load_with(&self.config_path, session.as_deref()) {
+        let sandbox = self.sandbox_config();
+        let overrides: Vec<&Path> = sandbox.iter().chain(session.iter()).map(PathBuf::as_path).collect();
+        let new = match config::load_with(&self.config_path, &overrides) {
             Ok(c) => c,
             Err(e) => {
                 let msg = e.to_string();

@@ -196,6 +196,7 @@ gauntlet.models = {
 -- changes in an overlay until /apply (/diff shows them). `sandbox = "podman"`
 -- (podman = { image }) or `sandbox = "vm"` (vm = { memory, cpus }) run bash in a
 -- container or a micro-VM instead. `sandbox = false` runs bash unconfined. Remove this table for a plain chat.
+-- /init-sandbox sets these per directory with a form (kept outside the project).
 gauntlet.agent = {
     mode  = "manual",
     allow = { "ls", "git status", "git diff", "cargo build", "cargo test" },

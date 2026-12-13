@@ -47,6 +47,13 @@ pub fn dir(cwd: &Path) -> Option<PathBuf> {
     Some(base.join("gauntlet/sessions").join(key))
 }
 
+/// The directory's sandbox settings (`/init-sandbox`), applied after the
+/// config for every session in it. Outside the project, like the sessions,
+/// so the sandboxed agent can't loosen its own sandbox.
+pub fn sandbox_config(dir: &Path) -> PathBuf {
+    dir.join("sandbox.lua")
+}
+
 impl Session {
     /// A new session in `dir` (the file appears on the first save).
     pub fn new(dir: &Path) -> Session {
