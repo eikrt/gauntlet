@@ -8,6 +8,7 @@
 //! next turn boundary.
 
 use super::*;
+use crate::chat::context_exceeded;
 
 /// How much of the Team view's right side a module's board takes; b cycles
 /// compact → full → hidden.
@@ -97,13 +98,6 @@ enum AgentAfter {
     Send(String),
     /// Send the next request of the turn in progress.
     Continue,
-}
-
-/// A server error that says the request didn't fit the context window
-/// (llama.cpp: "Context size has been exceeded", `exceed_context_size_error`).
-fn context_exceeded(error: &str) -> bool {
-    let e = error.to_lowercase();
-    ["context size", "exceed_context", "context length", "maximum context", "context window"].iter().any(|s| e.contains(s))
 }
 
 struct AgentBatch {
@@ -461,7 +455,7 @@ impl App {
     /// Start a turn with a new user message, compacting the history first
     /// when the last reply filled `gauntlet.chat.auto_compact` of the window.
     fn agent_send(&mut self, i: usize, text: String) {
-        if self.agent_context_full(i) && self.agent_compact(i, false, AgentAfter::Send(text.clone()), "context nearly full") {
+        if self.agent_context_full(i, text.len()) && self.agent_compact(i, false, AgentAfter::Send(text.clone()), "context nearly full") {
             return;
         }
         self.agent_send_now(i, text);
@@ -481,7 +475,7 @@ impl App {
     /// Send the next request of the turn in progress (after tool results),
     /// compacting first like `agent_send`.
     fn agent_next(&mut self, i: usize) {
-        if self.agent_context_full(i) && self.agent_compact(i, true, AgentAfter::Continue, "context nearly full") {
+        if self.agent_context_full(i, 0) && self.agent_compact(i, true, AgentAfter::Continue, "context nearly full") {
             return;
         }
         self.agent_next_now(i);
@@ -498,13 +492,14 @@ impl App {
         self.agents[i].state = AgentState::Thinking(id);
     }
 
-    /// The agent's last reply filled at least `gauntlet.chat.auto_compact` of
-    /// its model's context window (both must be known), like the chat's.
-    fn agent_context_full(&self, i: usize) -> bool {
+    /// The agent's next request (`Chat::projected_tokens`, with `extra`
+    /// characters of new prompt) would fill at least `gauntlet.chat.auto_compact`
+    /// of its model's context window (which must be known), like the chat's.
+    fn agent_context_full(&self, i: usize, extra: usize) -> bool {
         let a = &self.agents[i];
-        let (Some(fraction), Some(used)) = (self.config.chat.auto_compact, a.chat.context_tokens) else { return false };
+        let Some(fraction) = self.config.chat.auto_compact else { return false };
         let Some(size) = self.context_size(self.agent_target(a)) else { return false };
-        used as f64 >= fraction * size as f64
+        a.chat.projected_tokens(extra) as f64 >= fraction * size as f64
     }
 
     /// Summarize the agent's history before the cut (`Chat::compact_cut`) on

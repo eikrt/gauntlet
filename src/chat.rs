@@ -133,6 +133,9 @@ pub struct Chat {
     /// Tokens in the context as of the last reply (prompt + completion);
     /// `None` until a reply reports usage (e.g. right after a resume).
     pub context_tokens: Option<u64>,
+    /// `messages.len()` when `context_tokens` was measured: what came after
+    /// (tool results, a new prompt) isn't in that count yet.
+    context_mark: usize,
     /// Requests made for the current prompt (tool calls add more).
     pub turns: u32,
     /// Index in `messages` of the current prompt, to roll back to on failure.
@@ -261,6 +264,26 @@ impl Chat {
         self.scroll = None;
     }
 
+    /// Estimated tokens of the next request, plus `extra` characters about
+    /// to be added (a new prompt): the last measured `context_tokens` plus
+    /// what was added since, or, with no measurement (after a resume or a
+    /// compaction), the whole history. Characters / 3 errs on the high side
+    /// for code and JSON. The system prompt and tool schemas are only in a
+    /// measured count.
+    pub fn projected_tokens(&self, extra: usize) -> u64 {
+        let (base, since) = match self.context_tokens {
+            Some(n) => (n, self.messages.get(self.context_mark..).unwrap_or(&[])),
+            None => (0, &self.messages[..]),
+        };
+        base + ((message_chars(since) + extra) / 3) as u64
+    }
+
+    /// The text of the prompt being answered (what a failed reply rolls back).
+    pub fn current_prompt(&self) -> Option<&str> {
+        let m = self.messages.get(self.prompt_start)?;
+        (m["role"] == "user").then(|| m["content"].as_str()).flatten()
+    }
+
     /// The input's text, recorded in history and cleared.
     /// A user message added between turns (e.g. mail for a background
     /// agent arriving while it works); sent with the next request.
@@ -350,6 +373,8 @@ impl Chat {
         // Prompt + completion of the latest request: what fills the context now.
         if let Some(u) = result.as_ref().ok().and_then(|o| o.usage.as_ref()) {
             self.context_tokens = Some(u.total);
+            // Usage comes with a reply, whose message is pushed below.
+            self.context_mark = self.messages.len() + 1;
         }
         let Some(Entry::Assistant { outcome: slot, error, content, .. }) = self.current() else { return Vec::new() };
         match result {
@@ -926,6 +951,25 @@ fn push_tool(text: &mut Text, tool: &ToolEntry, spinner: char) {
 /// Messages as a readable transcript for summarizing. Tool results and very
 /// long messages are shortened; if it's still over `max_chars`, it's cut
 /// harder, then the middle goes.
+/// Characters of text in `messages`: contents and tool-call arguments.
+fn message_chars(messages: &[Value]) -> usize {
+    let text = |v: &Value| v.as_str().map_or(0, str::len);
+    messages
+        .iter()
+        .map(|m| {
+            let calls = m["tool_calls"].as_array().into_iter().flatten();
+            text(&m["content"]) + calls.map(|c| text(&c["function"]["arguments"]) + 20).sum::<usize>()
+        })
+        .sum()
+}
+
+/// A server error that says the request didn't fit the context window
+/// (llama.cpp: "Context size has been exceeded", `exceed_context_size_error`).
+pub fn context_exceeded(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["context size", "exceed_context", "context length", "maximum context", "context window"].iter().any(|s| e.contains(s))
+}
+
 fn transcript(messages: &[Value], max_chars: usize) -> String {
     let render = |tool_cap: usize, message_cap: usize| -> String {
         let cap = |s: &str, n: usize| -> String {
@@ -1051,6 +1095,57 @@ mod tests {
         assert!(chat.messages[0]["content"].as_str().unwrap().contains("- did one"));
         assert_eq!(chat.messages[2]["content"], "two");
         assert_eq!(chat.context_tokens, None);
+    }
+
+    #[test]
+    fn projection_counts_what_was_added_since_the_last_reply() {
+        let mut chat = Chat::default();
+        // Nothing measured: the whole history, ~3 characters a token.
+        chat.messages = vec![msg("user", &"x".repeat(300))];
+        assert_eq!(chat.projected_tokens(0), 100);
+        assert_eq!(chat.projected_tokens(30), 110, "plus the prompt about to be sent");
+
+        chat.messages.push(msg("user", "read it"));
+        chat.entries.push(Entry::Assistant {
+            model: "m".into(),
+            started: Instant::now(),
+            first_token: None,
+            reasoning: String::new(),
+            content: String::new(),
+            tool_text: String::new(),
+            outcome: None,
+            error: None,
+            restored: false,
+        });
+        let reply = Outcome {
+            usage: Some(crate::client::Usage { prompt: 900, completion: 100, total: 1000 }),
+            tool_calls: vec![ToolCall { id: "c1".into(), name: "read".into(), arguments: "{}".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let calls = chat.finish(Ok(reply));
+        assert_eq!(chat.messages.len(), 3);
+        assert_eq!(chat.projected_tokens(0), 1000, "the reply itself is in the measured count");
+        chat.tool_results(&calls, &["y".repeat(3000)]);
+        assert_eq!(chat.projected_tokens(0), 2000, "a big tool result counts before it is sent");
+
+        // A rolled-back prompt can leave the mark past the end.
+        chat.messages.truncate(1);
+        assert_eq!(chat.projected_tokens(0), 1000);
+        chat.restore(vec![msg("user", &"z".repeat(600))], "m");
+        assert_eq!(chat.projected_tokens(0), 200);
+    }
+
+    #[test]
+    fn a_failed_tool_turn_keeps_its_history_for_compaction() {
+        let mut chat = Chat::default();
+        chat.messages = vec![msg("user", "old"), msg("assistant", "done"), msg("user", "fix the build")];
+        chat.prompt_start = 2;
+        assert_eq!(chat.current_prompt(), Some("fix the build"));
+        chat.messages.extend(tool_turn("c1"));
+        chat.failed("HTTP 400: exceed_context_size_error".into());
+        assert_eq!(chat.messages.len(), 5, "failed() keeps the tool turn");
+        assert_eq!(chat.compact_cut(true), Some(3));
+        assert!(context_exceeded("HTTP 400: {\"error\":{\"type\":\"exceed_context_size_error\"}}"));
     }
 
     #[test]

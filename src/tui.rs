@@ -449,6 +449,9 @@ struct App {
     agent_sel: usize,
     /// A summarization in progress (`/compact` or automatic).
     compaction: Option<Compaction>,
+    /// A request failed for lack of context and was compacted and retried;
+    /// cleared by the next successful reply, so a second failure isn't retried.
+    compact_retry: bool,
     /// The router choosing the system prompt for a waiting prompt (`gauntlet.prompts`).
     routing: Option<Routing>,
     /// Tool calls of the current chat turn.
@@ -554,6 +557,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         always: HashSet::new(),
         batch: None,
         compaction: None,
+        compact_retry: false,
         routing: None,
         root_override: None,
         badge: None,
@@ -783,7 +787,7 @@ impl App {
         if let Some(command) = text.strip_prefix('/') {
             return self.command(command);
         }
-        match self.chat.compact_cut(false).filter(|_| self.context_nearly_full()) {
+        match self.chat.compact_cut(false).filter(|_| self.context_nearly_full(text.len())) {
             Some(cut) => self.start_compaction(cut, "", AfterCompact::Prompt(text)),
             None => self.send_prompt(text),
         }
@@ -875,6 +879,11 @@ impl App {
 
     /// A chat turn ended: work through its tool calls (`advance_batch`).
     fn finish_chat(&mut self, result: Result<Outcome, String>) {
+        match &result {
+            Ok(_) => self.compact_retry = false,
+            Err(e) if chat::context_exceeded(e) => return self.context_full(e.clone()),
+            Err(_) => {}
+        }
         let calls = self.chat.finish(result);
         if calls.is_empty() {
             return;
@@ -899,6 +908,42 @@ impl App {
         }
         self.batch = Some(ToolBatch { calls, results: Vec::new(), entry: 0, state: BatchState::Idle, stop: false });
         self.advance_batch();
+    }
+
+    /// The server refused a request as too long for its context (the
+    /// estimate in `context_nearly_full` fell short): compact, then retry,
+    /// once. Mid-run the tool work so far is kept and the run continues
+    /// from the summary; a fresh prompt is rolled back and sent again (or put
+    /// back into the input box when there's nothing to compact).
+    fn context_full(&mut self, error: String) {
+        let retry = !std::mem::replace(&mut self.compact_retry, true);
+        let give_up = if retry { "there's too little history to compact" } else { "it still doesn't fit after compacting" };
+        if self.chat.turns > 1 {
+            // Unlike `finish`, keep the tool turns: "continue" can pick up.
+            self.chat.failed(error);
+            match self.chat.compact_cut(true).filter(|_| retry) {
+                Some(cut) => {
+                    self.chat.info("the request didn't fit the model's context; compacting, then continuing");
+                    self.start_compaction(cut, "", AfterCompact::Continue);
+                }
+                None => self.chat.info(format!("the request didn't fit the model's context and {give_up}; try /compact, or /clear")),
+            }
+            return;
+        }
+        let prompt = self.chat.current_prompt().map(str::to_string);
+        self.chat.finish(Err(error));
+        match (prompt, self.chat.compact_cut(false).filter(|_| retry)) {
+            (Some(prompt), Some(cut)) => {
+                self.chat.info("the prompt didn't fit the model's context; compacting, then sending it again");
+                self.start_compaction(cut, "", AfterCompact::Prompt(prompt));
+            }
+            (prompt, _) => {
+                if let Some(prompt) = prompt.filter(|_| self.chat.input.text().is_empty()) {
+                    self.chat.input.set(prompt);
+                }
+                self.chat.info(format!("the prompt didn't fit the model's context and {give_up}; try /compact, or /clear"));
+            }
+        }
     }
 
     /// Handle the batch's calls in order until one needs approval or is a
@@ -1399,7 +1444,7 @@ impl App {
     /// Send the next turn of an agent run, compacting first if the context
     /// is nearly full (long runs on big projects fill it mid-task).
     fn continue_turn(&mut self) {
-        if let Some(cut) = self.chat.compact_cut(true).filter(|_| self.context_nearly_full()) {
+        if let Some(cut) = self.chat.compact_cut(true).filter(|_| self.context_nearly_full(0)) {
             return self.start_compaction(cut, "", AfterCompact::Continue);
         }
         self.send_next_turn();
@@ -1412,12 +1457,14 @@ impl App {
         self.send_chat(request);
     }
 
-    /// The last reply filled at least `gauntlet.chat.auto_compact` of the
-    /// server's context window (both must be known).
-    fn context_nearly_full(&self) -> bool {
-        let (Some(fraction), Some(used)) = (self.config.chat.auto_compact, self.chat.context_tokens) else { return false };
+    /// The next request (`Chat::projected_tokens`: the last measured usage
+    /// plus what was added since, e.g. tool results, plus `extra` characters
+    /// of a new prompt) would fill at least `gauntlet.chat.auto_compact` of the
+    /// server's context window (which must be known).
+    fn context_nearly_full(&self, extra: usize) -> bool {
+        let Some(fraction) = self.config.chat.auto_compact else { return false };
         let Some(size) = self.context_size(self.target) else { return false };
-        used as f64 >= fraction * size as f64
+        self.chat.projected_tokens(extra) as f64 >= fraction * size as f64
     }
 
     /// Ask the model to summarize `chat.messages[..cut]`; `then` says what
