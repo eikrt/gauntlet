@@ -12,12 +12,22 @@
 --                                    model that thinks) and junior (writes the code,
 --                                    one step at a time; a small model with
 --                                    thinking off or low)
---                                  Both open a form: ←→ on `layout` switches between
+--   /team research [question]      a research team: lead (splits the question into
+--                                    sub-questions, writes research/REPORT.md),
+--                                    researchers (search the web, write
+--                                    research/notes/*.md with sources) and checkers
+--                                    (verify each claim against the saved source).
+--                                    They work in files under research/ and email
+--                                    only pointers; research/web.sh (written when
+--                                    the team starts) searches and fetches pages
+--                                    through bash, so the sandbox's network rules
+--                                    apply (gauntlet.agent.network)
+--                                  All open a form: ←→ on `layout` switches between
 --                                    them, then how many of each role (e.g. 4
 --                                    developers: developer-1 .. developer-4; mail to
 --                                    "developer" reaches all of them), then each
 --                                    member's model and reasoning. Without a goal,
---                                    architect or senior asks you for one
+--                                    architect, senior or lead asks you for one
 --   /team default [goal]           the layout in gauntlet.team_layout (else scrum)
 --   /team                          with no team: /team default; else who's on the
 --                                    team and the latest mail
@@ -489,9 +499,184 @@ local function parse_steps(arg)
     return steps
 end
 
+
+-- The research layout: a lead splits a question into sub-questions,
+-- researchers search the web and write what they find, with sources, into
+-- files under research/, and checkers verify the claims against the saved
+-- sources. The substance lives in those files; emails only say which file
+-- changed. Web access is research/web.sh (written there when the team starts),
+-- which runs through bash, so it obeys the sandbox's network rules.
+local RESEARCH = "research"
+local WEB_SH = [==[
+#!/usr/bin/env bash
+# The research team's web access, through bash (so it stays inside the agent's
+# sandbox and its network rules). Needs only curl and awk.
+#
+#   web.sh search <query...>        numbered results: title, URL, snippet
+#   web.sh fetch <url> [from [n]]   the page as text, saved under sources/ next to
+#                                   this script; prints lines from..from+n-1
+#                                   (default 1, 150) and the saved file's path
+#   web.sh show <file> [from [n]]   more lines of a saved page
+#   web.sh text < page.html          HTML (e.g. a local file) as text
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+ua='Mozilla/5.0 (X11; Linux x86_64) gauntlet-research'
+
+# HTML on stdin → readable text: drop scripts, styles and tags, decode the
+# common entities, keep links as "text <url>", drop blank lines.
+to_text() {
+    awk '
+    BEGIN { RS = "\001" }
+    {
+        s = $0
+        gsub(/\r/, "", s)
+        gsub(/<!--([^-]|-[^-])*-->/, "", s)
+        while (match(tolower(s), /<(script|style|noscript|svg|head)[ >]/)) {
+            p = RSTART
+            tag = tolower(substr(s, p + 1, RLENGTH - 2))
+            rest = substr(s, p)
+            if (!match(tolower(rest), "</" tag ">")) { s = substr(s, 1, p - 1); break }
+            s = substr(s, 1, p - 1) substr(rest, RSTART + RLENGTH)
+        }
+        out = ""
+        while (match(s, /<[Aa][ \t\n][^>]*[Hh][Rr][Ee][Ff]="https?:[^"]*"[^>]*>/)) {
+            a = substr(s, RSTART, RLENGTH)
+            out = out substr(s, 1, RSTART - 1)
+            s = substr(s, RSTART + RLENGTH)
+            match(a, /"https?:[^"]*"/)
+            url = substr(a, RSTART + 1, RLENGTH - 2)
+            if (!match(s, /<\/[Aa]>/)) continue
+            label = substr(s, 1, RSTART - 1)
+            s = substr(s, RSTART + RLENGTH)
+            bare = label; gsub(/<[^>]*>|[ \t\n]/, "", bare)
+            out = out label (bare == "" ? "" : " \003" url "\004")
+        }
+        s = out s
+        gsub(/<\/?(p|div|br|li|tr|h[1-6]|section|article|pre|blockquote|table|ul|ol|dd|dt)[^>]*>/, "\n", s)
+        gsub(/<\/?(P|DIV|BR|LI|TR|H[1-6])[^>]*>/, "\n", s)
+        gsub(/<[^>]*>/, "", s)
+        gsub(/\003/, "<", s); gsub(/\004/, ">", s)
+        gsub(/&nbsp;/, " ", s); gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s)
+        gsub(/&quot;/, "\"", s); gsub(/&#39;|&#x27;|&apos;|&rsquo;|&lsquo;/, "\x27", s)
+        gsub(/&ldquo;|&rdquo;/, "\"", s); gsub(/&mdash;/, "—", s); gsub(/&ndash;/, "–", s)
+        gsub(/&amp;/, "\\&", s)
+        n = split(s, lines, "\n")
+        for (i = 1; i <= n; i++) {
+            l = lines[i]
+            gsub(/[ \t]+/, " ", l); sub(/^ /, "", l); sub(/ $/, "", l)
+            if (l != "") print l
+        }
+    }'
+}
+
+urldecode() { local s=${1//+/ }; printf '%b' "${s//%/\\x}"; }
+urlencode() {
+    local s=$1 out= c i
+    for ((i = 0; i < ${#s}; i++)); do
+        c=${s:i:1}
+        case $c in [a-zA-Z0-9.~_-]) out+=$c ;; ' ') out+=+ ;; *) out+=$(printf '%%%02X' "'$c") ;; esac
+    done
+    printf '%s' "$out"
+}
+
+show() {
+    local file=$1 from=${2:-1} n=${3:-150} total
+    total=$(wc -l < "$file")
+    sed -n "${from},$((from + n - 1))p" "$file"
+    if (( from + n - 1 < total )); then
+        echo "--- lines $from-$((from + n - 1)) of $total; more: $0 show ${file#"$PWD"/} $((from + n))"
+    else
+        echo "--- end ($total lines)"
+    fi
+}
+
+case ${1:-} in
+search)
+    shift
+    [ $# -gt 0 ] || { echo "usage: $0 search <query>"; exit 2; }
+    html=$(curl -sSL --max-time 20 -A "$ua" "https://lite.duckduckgo.com/lite/?q=$(urlencode "$*")") || { echo "search failed (no network?)"; exit 1; }
+    # Each result: a result-link anchor (title, redirect URL) then a result-snippet cell.
+    printf '%s' "$html" | tr '\n' ' ' | sed 's/<a /\n<a /g; s/<td class=.result-snippet.>/\nSNIPPET:/g' | awk '
+        /class=.result-link./ {
+            if (match($0, /uddg=[^&"]*/)) url = substr($0, RSTART + 5, RLENGTH - 5); else url = ""
+            t = $0; sub(/^[^>]*>/, "", t); sub(/<.*/, "", t)
+            k++; print k ". " t; print "   URL " url; next
+        }
+        /^SNIPPET:/ { s = $0; sub(/^SNIPPET:/, "", s); sub(/<\/td>.*/, "", s); gsub(/<[^>]*>/, "", s); gsub(/  +/, " ", s); print "   " s; print "" }
+        END { if (!k) print "no results (or the search page changed)" }
+    ' | while IFS= read -r line; do
+        if [[ $line == "   URL "* ]]; then printf '   %s\n' "$(urldecode "${line#   URL }")"; else
+            line=${line//&amp;/&}; line=${line//&lt;/<}; line=${line//&gt;/>}; line=${line//&#x27;/\'}; line=${line//&quot;/\"}; printf '%s\n' "$line"; fi
+    done
+    ;;
+fetch)
+    url=${2:-}
+    [[ $url == http://* || $url == https://* ]] || { echo "usage: $0 fetch <http(s) url> [from [n]]"; exit 2; }
+    mkdir -p "$here/sources"
+    name=$(printf '%s' "$url" | sed -E 's#^https?://##; s#[^A-Za-z0-9._-]+#_#g' | cut -c1-80)
+    file="$here/sources/$name.txt"
+    tmp=$(mktemp)
+    meta=$(curl -sSL --max-time 30 --max-filesize 20000000 -A "$ua" -o "$tmp" -w '%{http_code} %{content_type}' "$url") || { echo "fetch failed: $url"; rm -f "$tmp"; exit 1; }
+    code=${meta%% *} type=${meta#* }
+    {
+        printf 'Source: %s\nFetched: %s (HTTP %s)\n\n' "$url" "$(date -u +%Y-%m-%dT%H:%MZ)" "$code"
+        case $type in
+        *html*|'') to_text < "$tmp" ;;
+        text/*|*json*|*xml*) cat "$tmp" ;;
+        *) echo "(not text: $type; $(wc -c < "$tmp") bytes)" ;;
+        esac
+    } > "$file"
+    rm -f "$tmp"
+    [[ $code == 2* ]] || echo "warning: HTTP $code (an error page?)"
+    echo "saved: ${file#"$PWD"/}"
+    show "$file" "${3:-1}" "${4:-150}"
+    ;;
+text)
+    to_text
+    ;;
+show)
+    [ -f "${2:-}" ] || { echo "usage: $0 show <saved file> [from [n]]"; exit 2; }
+    show "$2" "${3:-1}" "${4:-150}"
+    ;;
+*)
+    sed -n '2,11p' "$0"
+    exit 2
+    ;;
+esac
+]==]
+
+-- Write research/web.sh into the team's project (once per start, so a newer
+-- gauntlet updates it) and make it executable.
+local function install_web(app, step)
+    local root = (step.place and step.place.root) or app.root or app.cwd
+    local dir = root .. "/" .. RESEARCH
+    gauntlet.exec({ "mkdir", "-p", dir .. "/notes", dir .. "/sources", dir .. "/checks" })
+    local f = assert(io.open(dir .. "/web.sh", "w"))
+    f:write(WEB_SH)
+    f:close()
+    gauntlet.exec({ "chmod", "+x", dir .. "/web.sh" })
+end
+
+local RESEARCH_FLOW = [[The research lives in files under research/, not in email:
+  research/QUESTION.md       the question and its sub-questions, each with its owner and notes file (lead writes it)
+  research/notes/<topic>.md  the findings for one sub-question, with sources (only its owner writes it)
+  research/sources/          web pages saved as text by web.sh fetch; cite these
+  research/checks/<topic>.md a checker's verdict on each claim of notes/<topic>.md
+  research/REPORT.md         the final answer (lead writes it)
+Every file has one writer. Don't edit a teammate's file: write your own and email them.
+An email is a pointer, two or three lines: which file changed, the one-line gist, and what you want from the recipient. Never paste findings into an email; the reader opens the file.
+The web, through bash:
+  research/web.sh search <query>        results: title, URL, snippet
+  research/web.sh fetch <url>           saves the page as text in research/sources/ and prints its first 150 lines
+  research/web.sh show <file> <line>    reads a saved page further; rg -n <word> research/sources/<file> finds the part you need
+A search snippet isn't a source: fetch the page and read the relevant part before citing it. If web.sh reports no network, email user once (the sandbox may block it: gauntlet.agent.network) and stop.
+When your part is done, email whoever waits on it, then stop: new mail wakes you.]]
+
+
 -- Ready-made teams: /team <layout> <goal>. Each role is { name, task, waits,
--- min, max, hint, rules, reasoning } (`rules` goes into that member's system prompt
--- only, `reasoning` is its default level), and a layout's `flow` replaces FLOW: /team asks how many of each to start (min..max, see
+-- min, max, hint, rules, prompt, reasoning } (`rules` goes into that member's system prompt
+-- only; `prompt` names a file in prompts/team/ that's used instead, see role_prompt;
+-- `reasoning` is its default level), and a layout's `flow` replaces FLOW: /team asks how many of each to start (min..max, see
 -- start_layout), and a role with several members becomes name-1, name-2, ...;
 -- the goal is put at the top of the plan every agent sees. A step with `waits`
 -- starts idle and begins when that teammate's email wakes it, so it can't
@@ -532,8 +717,15 @@ If the step is unclear, or doesn't fit the code you find, don't guess: email sen
 If the check still fails after 3 attempts, email senior the command, the error output and what you tried, and stop.
 Send your emails to senior, not to user.]] },
     },
+    research = {
+        flow = RESEARCH_FLOW,
+        setup = install_web,
+        { "lead", "Own the question and the answer: split it into sub-questions in research/QUESTION.md, give each researcher theirs, review their notes (and the checkers' verdicts), and write research/REPORT.md. Don't do the searching yourself.", min = 1, max = 1, hint = "splits the question, writes the report", reasoning = "high", prompt = "research-lead" },
+        { "researcher", "Answer your sub-questions from research/QUESTION.md with web sources, in your notes files; tell lead (and the checkers, if any) when a file is done.", "lead", min = 1, max = 6, hint = "searches the web, writes notes with sources", prompt = "researcher" },
+        { "checker", "Verify the researchers' notes against their sources: write research/checks/<topic>.md for each notes file you're told is done, and email the problems to its owner and the verdict to lead.", "researcher", min = 0, max = 2, hint = "verifies claims against the sources (0: none)", prompt = "research-checker" },
+    },
 }
-local LAYOUT_NAMES = { "scrum", "pair" }
+local LAYOUT_NAMES = { "scrum", "pair", "research" }
 
 -- The layout a word stands for, or nil.
 local function layout_named(word)
@@ -643,6 +835,8 @@ function spawn_team(app, dir, steps, goal, asks)
         end
     end
     archive(dir)
+    -- A layout's setup (research: install web.sh) runs once, before anyone starts.
+    if steps[1] and steps[1].setup then steps[1].setup(app, steps[1]) end
     local names, plan = {}, goal and { "Goal: " .. goal } or {}
     for n, s in ipairs(steps) do
         names[#names + 1] = s.name
@@ -680,6 +874,21 @@ function spawn_team(app, dir, steps, goal, asks)
     if asks then app.info(("no goal given: %s will ask you for it; answer with /team say %s <goal>"):format(asks, asks)) end
 end
 
+-- A role's prompt file, prompts/team/<name>.md beside the config, read when
+-- the team starts (so edits apply to the next team without a reload). A
+-- missing file is reported and the role goes without it.
+local function role_prompt(name)
+    local path = ("%s/prompts/team/%s.md"):format(gauntlet.config_dir or ".", name)
+    local f = io.open(path, "r")
+    if not f then
+        gauntlet.post(("/team: no %s, so %s starts without its instructions"):format(path, name))
+        return nil
+    end
+    local text = f:read("a"):gsub("%s+$", "")
+    f:close()
+    return text
+end
+
 -- A layout's steps for `counts` (role → how many): a role with one member
 -- keeps its name, more become role-1, role-2, ...; a role with none is left
 -- out, and whoever waited for it waits for what it would have waited for.
@@ -703,9 +912,10 @@ local function expand(layout, counts)
     for _, r in ipairs(layout) do
         if #members[r[1]] > 0 then
             k = k + 1
+            local rules = r.rules or (r.prompt and role_prompt(r.prompt))
             for _, name in ipairs(members[r[1]]) do
                 steps[#steps + 1] = { name = name, role = r[1], k = k, task = r[2], waits = waits_for(r[1]), model = models[r[1]], reasoning = reasoning[r[1]] or r.reasoning,
-                    on_board = r.board, rules = r.rules, flow = layout.flow, hint = r.hint }
+                    on_board = r.board, rules = rules, flow = layout.flow, setup = layout.setup, hint = r.hint }
             end
         end
     end
@@ -718,7 +928,7 @@ function start_layout(app, dir, layout, goal)
     local defaults = type(gauntlet.team_counts) == "table" and gauntlet.team_counts or {}
     local fields = { {
         name = "layout", choices = LAYOUT_NAMES, value = layout,
-        hint = "scrum: a team with a task board · pair: senior plans, junior codes",
+        hint = "scrum: a team with a task board · pair: senior plans, junior codes · research: web research into research/",
     } }
     for _, l in ipairs(LAYOUT_NAMES) do
         for _, r in ipairs(LAYOUTS[l]) do
@@ -738,7 +948,7 @@ function start_layout(app, dir, layout, goal)
             local picked, asks = LAYOUTS[counts.layout], nil
             if not goal then
                 asks = picked[1][1]
-                goal = ("not given yet: %s asks \"user\" what to build and passes the answer on"):format(asks)
+                goal = ("not given yet: %s asks \"user\" %s and passes the answer on"):format(asks, counts.layout == "research" and "what to research" or "what to build")
             end
             local steps = expand(picked, counts)
             for _, s in ipairs(steps) do s.board_mode = counts.board end
@@ -748,7 +958,7 @@ function start_layout(app, dir, layout, goal)
 end
 
 -- For other modules (/benchmark): start a layout without asking.
--- opts: layout ("scrum", the default, or "pair"), goal, counts = { role = n } (default 1 each), model (for everyone),
+-- opts: layout ("scrum", the default, "pair" or "research"), goal, counts = { role = n } (default 1 each), model (for everyone),
 -- models and reasoning = { role = ... }, board (a board mode), place = { root,
 -- writable, env, reads } (as in app.spawn; needs the caller's `workspace`
 -- permission). Returns the members' names.
@@ -806,7 +1016,7 @@ function pick_models(app, dir, steps, goal, asks)
 end
 
 gauntlet.command("team", {
-    usage = "/team [scrum|pair [goal] | <steps>]",
+    usage = "/team [scrum|pair|research [goal] | <steps>]",
     description = "agents that work on a plan together and email each other; /team board, mail, say, model, stop, resume, clear",
     run = run,
 })

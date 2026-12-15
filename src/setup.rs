@@ -39,6 +39,9 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("prompts/tasks/summarizer.md", include_str!("../prompts/tasks/summarizer.md")),
     ("prompts/tasks/tool-caller.md", include_str!("../prompts/tasks/tool-caller.md")),
     ("prompts/team/background-agent.md", include_str!("../prompts/team/background-agent.md")),
+    ("prompts/team/research-checker.md", include_str!("../prompts/team/research-checker.md")),
+    ("prompts/team/research-lead.md", include_str!("../prompts/team/research-lead.md")),
+    ("prompts/team/researcher.md", include_str!("../prompts/team/researcher.md")),
     ("prompts/team/developer.md", include_str!("../prompts/team/developer.md")),
     ("prompts/team/tester.md", include_str!("../prompts/team/tester.md")),
 ];

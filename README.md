@@ -96,7 +96,7 @@ next reply.
 
 Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
 picker; type to filter, enter picks), `/system
-[text]` (`/system -` resets it), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/init-sandbox`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
+[text]` (`/system -` resets it), `/chat <text>` (sends only the text: no system prompt, memory or tools), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/init-sandbox`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
 from `gauntlet.chat = { system, max_tokens, temperature = 0.7,
 max_turns, auto_compact = 0.8, reasoning, tools }` (`max_tokens`: the longest reply, thinking included; unset, it's the
 server's context size (`n_ctx`) on a local server and 4096 on hosted APIs; `max_turns`: requests per prompt, 50 with the agent, 8 without;
@@ -436,8 +436,8 @@ when it's idle, so an agent whose step depends on another just waits for its
 email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1●`
 (working / idle); ctrl+t shows them working.
 
-- `/team scrum [goal]` and `/team pair [goal]` start a ready-made team for one
-  goal. Both open the same form: ←/→ on `layout` switches between them. A bare
+- `/team scrum [goal]`, `/team pair [goal]` and `/team research [question]` start a
+  ready-made team for one goal. All open the same form: ←/→ on `layout` switches between them. A bare
   `/team` (when no team is running) or `/team default [goal]` opens it at
   `gauntlet.team_layout` (else `scrum`).
 - **The scrum layout:** `architect` (works out the design and mails
@@ -453,7 +453,24 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   junior a small or fast one. Unless `gauntlet.team_reasoning` says otherwise,
   senior starts at reasoning `high` and junior at `off`. There's no task board. Up
   to 4 juniors can work on separate files, but one is the usual pair.
-- Without a goal, `architect` (or `senior`) asks you for it by mail; answer with
+- **The research layout:** `lead` splits the question into sub-questions in
+  `research/QUESTION.md` and gives each to a `researcher` (1 to 6). Researchers
+  search the web, save the pages they read as text under `research/sources/`, and
+  write `research/notes/<topic>.md`: a short answer, findings with `[n]`
+  citations, conflicts and gaps, and the sources. `checker`s (0 to 2) open the cited
+  pages and mark each claim supported, not supported or unclear in
+  `research/checks/<topic>.md`. When everything is in, lead writes
+  `research/REPORT.md` and mails you the answer. The files hold the substance:
+  every file has one writer, and an email only says which file changed. Web access
+  is `research/web.sh` (`search <query>`, `fetch <url>`, `show <file> <line>`,
+  using curl and DuckDuckGo's lite page), which the module writes into the project
+  when the team starts. It runs through bash, so the sandbox's network rules
+  apply: `gauntlet.agent.network = "none"` leaves the team offline, and with
+  `{ hosts = … }` add `lite.duckduckgo.com` and the sites they need. Lead starts
+  at reasoning `high`. The roles' instructions are `prompts/team/research-lead.md`,
+  `researcher.md` and `research-checker.md` next to the config, read each time a
+  team starts, so you can edit them without reloading.
+- Without a goal, `architect` (or `senior`, or `lead`) asks you for it by mail; answer with
   `/team say architect <goal>`. Layouts live in the `LAYOUTS` table in
   `modules/team.lua`.
 - **How many of each:** under the layout, the form has one count per

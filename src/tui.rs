@@ -802,6 +802,17 @@ impl App {
         self.send_chat(request);
     }
 
+    /// `/chat <text>`: the text alone, with no system prompt (agent
+    /// instructions, memory, automatic prompt) and no tools. The earlier
+    /// history is still sent, so the conversation carries on.
+    fn send_raw(&mut self, text: String) {
+        self.chat.profile = None;
+        let max_tokens = self.max_tokens(self.target);
+        let extras = chat::Extras { system: None, tools: None };
+        let request = self.chat.begin(text, &self.config.targets[self.target].name, &self.config.chat, max_tokens, extras);
+        self.send_chat(request);
+    }
+
     /// System prompt and tools for the next chat request. The system prompt
     /// is the agent's instructions (a plain chat gets just the date/OS
     /// line), the project memory file (read fresh each time, so edits apply
@@ -1303,6 +1314,8 @@ impl App {
                 }
                 Err(e) => self.chat.info(e),
             },
+            "chat" if arg.is_empty() => self.chat.info("usage: /chat <text> — sends just the text: no system prompt, memory or tools"),
+            "chat" => self.send_raw(arg.to_string()),
             "remember" if arg.is_empty() => self.chat.info("usage: /remember <note> — appends it to the project memory file"),
             "remember" => match memory::remember(&self.cwd, arg) {
                 Ok(path) => self.chat.info(format!("remembered in {} (used from the next message on)", path.display())),

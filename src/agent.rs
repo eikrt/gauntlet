@@ -1089,19 +1089,92 @@ pub fn spawn_bash(
     policy: &BashPolicy,
     cwd: &Path,
     timeout: Duration,
-    mut on_output: impl FnMut(String) + Send + 'static,
+    on_output: impl FnMut(String) + Send + 'static,
     on_done: impl FnOnce(String) + Send + 'static,
 ) -> Result<BashHandle, String> {
     if let BashPolicy::Vm(vm) = policy {
         return spawn_vm_bash(command, vm.clone(), cwd, timeout, on_output, on_done);
     }
+    if let BashPolicy::Podman(container) = policy {
+        return spawn_podman_bash(command, policy, container.clone(), cwd, timeout, on_output, on_done);
+    }
     // Merge stderr into stdout so the output stays in order.
-    let (mut command, inside) = policy.spawn_parts(&format!("exec 2>&1\n{command}"))?;
+    let (command, inside) = policy.spawn_parts(&format!("exec 2>&1\n{command}"))?;
+    // A failure to start has already gone to on_done; nothing to kill then.
+    Ok(run_parts(command, inside, cwd, timeout, on_output, on_done)
+        .unwrap_or_else(|| BashHandle { pgid: None, killed: Arc::default(), kill_inside: None, stop: None }))
+}
+
+/// A command in the podman container. Starting the container (the first
+/// command, which may pull the image: minutes for a big one) happens on the
+/// command's own thread, so the TUI keeps running; the handle kills the
+/// command once it has started, or right as it starts.
+fn spawn_podman_bash(
+    command: &str,
+    policy: &BashPolicy,
+    container: Arc<crate::podman::Container>,
+    cwd: &Path,
+    timeout: Duration,
+    mut on_output: impl FnMut(String) + Send + 'static,
+    on_done: impl FnOnce(String) + Send + 'static,
+) -> Result<BashHandle, String> {
+    let killed = Arc::new(AtomicBool::new(false));
+    let inner: Arc<std::sync::Mutex<Option<BashHandle>>> = Arc::default();
+    let stop: Arc<dyn Fn() + Send + Sync> = {
+        let inner = inner.clone();
+        Arc::new(move || {
+            if let Some(h) = &*inner.lock().unwrap() {
+                h.kill();
+            }
+        })
+    };
+    let handle = BashHandle { pgid: None, killed: killed.clone(), kill_inside: None, stop: Some(stop) };
+    let (policy, script, cwd) = (policy.clone(), format!("exec 2>&1\n{command}"), cwd.to_path_buf());
+    std::thread::spawn(move || {
+        if !container.is_started() {
+            on_output(format!("(starting the podman container; the first time pulls {}, which can take a while)\n", container.image()));
+        }
+        let (command, inside) = match policy.spawn_parts(&script) {
+            Ok(parts) => parts,
+            Err(e) => return on_done(format!("error: {e}")),
+        };
+        if killed.load(Ordering::SeqCst) {
+            return on_done("cancelled by the user (killed)\n(no output)".to_string());
+        }
+        if let Some(h) = run_parts(command, inside, &cwd, timeout, on_output, on_done) {
+            *inner.lock().unwrap() = Some(h);
+            // A kill that came in while it was starting.
+            if killed.load(Ordering::SeqCst) {
+                if let Some(h) = &*inner.lock().unwrap() {
+                    h.kill();
+                }
+            }
+        }
+    });
+    Ok(handle)
+}
+
+/// Start `command` (from `BashPolicy::spawn_parts`) and stream it on a new
+/// thread; a failure to start goes to `on_done` (and gives no handle).
+fn run_parts(
+    mut command: Command,
+    inside: Option<Vec<String>>,
+    cwd: &Path,
+    timeout: Duration,
+    mut on_output: impl FnMut(String) + Send + 'static,
+    on_done: impl FnOnce(String) + Send + 'static,
+) -> Option<BashHandle> {
     // One pipe for stdout and stderr, so messages from the wrappers (the
     // sandbox helper, podman) land in the output too, not on the terminal.
-    let (mut stdout, writer) = std::io::pipe().map_err(|e| format!("can't create a pipe: {e}"))?;
-    let writer_err = writer.try_clone().map_err(|e| format!("can't create a pipe: {e}"))?;
-    let mut child = command
+    let pipe = std::io::pipe().and_then(|(r, w)| Ok((r, w.try_clone()?, w)));
+    let (mut stdout, writer_err, writer) = match pipe {
+        Ok(p) => p,
+        Err(e) => {
+            on_done(format!("error: can't create a pipe: {e}"));
+            return None;
+        }
+    };
+    let child = command
         .current_dir(cwd)
         .env("PAGER", "cat")
         .env("GIT_PAGER", "cat")
@@ -1110,8 +1183,14 @@ pub fn spawn_bash(
         .stdout(writer)
         .stderr(writer_err)
         .process_group(0)
-        .spawn()
-        .map_err(|e| format!("can't start bash: {e}"))?;
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            on_done(format!("error: can't start bash: {e}"));
+            return None;
+        }
+    };
     // Our copies of the write end must go, or reading would never see EOF.
     drop(command);
     let pgid = child.id();
@@ -1162,7 +1241,7 @@ pub fn spawn_bash(
         };
         on_done(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
     });
-    Ok(handle)
+    Some(handle)
 }
 
 #[cfg(test)]

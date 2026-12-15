@@ -424,7 +424,7 @@ pub fn take_actions() -> Vec<Action> {
 
 /// Built-in command names a module can't take.
 const RESERVED: &[&str] = &[
-    "help", "?", "clear", "new", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
+    "help", "?", "chat", "clear", "new", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
     "compact", "memory", "remember", "tasks", "usage", "config", "init-sandbox", "reload", "reasoning", "modules", "diff", "apply", "discard", "quit", "exit", "q",
 ];
 
@@ -945,14 +945,18 @@ mod tests {
         form.submit().unwrap();
         let actions = take_actions();
         // The models and reasoning form.
-        let Some(Action::Form(form)) = actions.first() else { return actions };
+        // (Anything queued before it, such as a missing prompt file's notice, is kept.)
+        let Some(i) = actions.iter().position(|a| matches!(a, Action::Form(_))) else { return actions };
+        let Action::Form(form) = &actions[i] else { unreachable!() };
         let mut form = (**form).clone();
+        let mut before = actions[..i].to_vec();
         for (name, model) in models {
             let field = form.fields.iter_mut().find(|f| f.name == *name).expect("member");
             field.value = field.choices.iter().position(|c| c == model).expect("model") as i64;
         }
         form.submit().unwrap();
-        take_actions()
+        before.extend(take_actions());
+        before
     }
 
     /// Call one of a spawned agent's module tools like the app would.
@@ -1078,6 +1082,77 @@ mod tests {
         let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
         let levels: Vec<_> = specs(&start_team(&cfg, "", &ctx(&dir), &[])).iter().map(|s| (s.name.clone(), s.reasoning.clone())).collect();
         assert_eq!(levels, [("senior".to_string(), None), ("junior".to_string(), Some("low".to_string()))]);
+    }
+
+    #[test]
+    fn team_research_layout_works_in_files_and_installs_web_sh() {
+        let dir = setup("team-research", "gauntlet.agent = true", &[("team.lua", include_str!("../modules/team.lua"))]);
+        std::fs::create_dir_all(dir.join("prompts/team")).unwrap();
+        for (name, text) in [
+            ("research-lead", include_str!("../prompts/team/research-lead.md")),
+            ("researcher", include_str!("../prompts/team/researcher.md")),
+            ("research-checker", include_str!("../prompts/team/research-checker.md")),
+        ] {
+            std::fs::write(dir.join(format!("prompts/team/{name}.md")), text).unwrap();
+        }
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        let specs = |actions: &[Action]| -> Vec<SpawnSpec> {
+            actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some((**s).clone()) } else { None }).collect()
+        };
+
+        // The form shows the research roles.
+        take_actions();
+        let actions = run(&cfg, "team", "research Which TLS crates do post-quantum?", &ctx(&dir));
+        let [Action::Form(form)] = &actions[..] else { panic!("{actions:?}") };
+        let shown: Vec<&str> = form.fields.iter().enumerate().filter(|(i, _)| form.visible(*i)).map(|(_, f)| f.name.as_str()).collect();
+        assert_eq!((form.fields[0].shown().as_str(), shown), ("research", vec!["layout", "lead", "researcher", "checker"]));
+
+        let actions = start_team(&cfg, "research Which TLS crates do post-quantum?", &ctx(&dir), &[("researcher", 2)]);
+        let team = specs(&actions);
+        let names: Vec<&str> = team.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["lead", "researcher-1", "researcher-2", "checker"]);
+        // Lead thinks and starts; researchers wait for lead, the checker for a researcher.
+        assert_eq!(team[0].reasoning.as_deref(), Some("high"));
+        assert!(team[0].prompt.starts_with("Begin your part (step 1): Own the question") && team[1..].iter().all(|s| s.prompt.is_empty()));
+        assert!(team[1].system.contains("You begin when lead emails you") && team[3].system.contains("You begin when researcher emails you"));
+        for s in &team {
+            assert!(s.system.contains("Goal: Which TLS crates do post-quantum?\n1. [lead]"), "{}", s.system);
+            assert!(s.system.contains("The research lives in files under research/") && s.system.contains("research/web.sh search <query>"));
+            assert!(!s.system.contains("Work only on your part") && !s.system.contains("board"), "{}", s.system);
+        }
+        assert!(team[1].system.contains("How to work as researcher") && team[1].system.contains("## Sources") && !team[1].system.contains("How to work as lead"));
+        assert!(team[1].system.contains("\"researcher\" = researcher-1, researcher-2"));
+        assert!(team[0].system.contains("How to work as lead") && team[3].system.contains("How to work as checker"));
+        // The prompt files are read when a team starts: an edit applies to the next one, a missing file is reported.
+        std::fs::write(dir.join("prompts/team/research-checker.md"), "Check twice.").unwrap();
+        std::fs::remove_file(dir.join("prompts/team/research-lead.md")).unwrap();
+        let again = start_team(&cfg, "research q", &ctx(&dir), &[]);
+        let edited = specs(&again);
+        assert!(edited[2].system.ends_with("Check twice."), "{}", edited[2].system);
+        assert!(!edited[0].system.contains("How to work as lead"));
+        assert!(again.iter().any(|a| matches!(a, Action::Info(m) if m.contains("research-lead.md, so research-lead starts without"))), "{again:?}");
+        std::fs::write(dir.join("prompts/team/research-lead.md"), include_str!("../prompts/team/research-lead.md")).unwrap();
+
+        // web.sh and the folders are there before anyone starts; `text` turns HTML into lines.
+        let web = dir.join("research/web.sh");
+        assert!(["notes", "sources", "checks"].iter().all(|d| dir.join("research").join(d).is_dir()));
+        let mut child = Command::new(&web)
+            .arg("text")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("web.sh is executable");
+        let html = "<html><head><title>t</title><style>p{}</style></head><body><script>var x = 1;</script>\n<h1>Title</h1><p>One &amp; <a href=\"https://example.com/a\">two</a></p><p>  three  </p></body></html>";
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), html.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "Title\nOne & two <https://example.com/a>\nthree\n");
+        let usage = Command::new(&web).output().unwrap();
+        assert!(String::from_utf8_lossy(&usage.stdout).contains("web.sh search <query...>"));
+
+        // Without a question, lead asks for one.
+        let actions = start_team(&cfg, "research", &ctx(&dir), &[]);
+        assert!(specs(&actions)[0].system.contains("Goal: not given yet: lead asks \"user\" what to research"));
+        assert!(matches!(actions.last(), Some(Action::Info(m)) if m.contains("/team say lead <goal>")), "{actions:?}");
     }
 
     #[test]
@@ -1211,7 +1286,7 @@ mod tests {
         let fields: Vec<_> = form.fields.iter().enumerate().filter(|(i, _)| form.visible(*i)).map(|(_, f)| (f.name.as_str(), f.value, f.min, f.max)).collect();
         assert_eq!(
             fields,
-            [("layout", 0, 0, 1), ("architect", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("e2e", 1, 0, 8), ("board", 0, 0, 2)] // board: follow
+            [("layout", 0, 0, 2), ("architect", 1, 1, 1), ("scrummaster", 1, 0, 1), ("developer", 1, 0, 8), ("tester", 2, 0, 8), ("e2e", 1, 0, 8), ("board", 0, 0, 2)] // board: follow
         );
 
         // 4 developers, no scrummaster, no e2e (and a architect count past its max is clamped).

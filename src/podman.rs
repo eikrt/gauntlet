@@ -85,6 +85,16 @@ impl Container {
         Ok(())
     }
 
+    /// Whether the container has been started (false while another
+    /// command is starting it).
+    pub fn is_started(&self) -> bool {
+        self.started.try_lock().is_ok_and(|s| *s)
+    }
+
+    pub fn image(&self) -> &str {
+        &self.spec.settings.image
+    }
+
     fn running(&self) -> bool {
         Command::new("podman")
             .args(["container", "exists", &self.name])
@@ -199,6 +209,31 @@ mod tests {
         assert!(args.contains("--userns=keep-id") && args.contains("--network=none") && args.contains("--ulimit=cpu=60:60"), "{args}");
         assert!(args.ends_with("docker.io/library/debian:stable-slim sleep infinity"), "{args}");
         assert!(!args.contains(&std::env::var("HOME").unwrap_or_default()) || std::env::var("HOME").unwrap_or_default().is_empty(), "the host home isn't mounted: {args}");
+    }
+
+    /// Starting the container (here: an image that can't be pulled) happens
+    /// on the command's thread: spawn_bash returns at once, and the failure
+    /// arrives as the command's result.
+    #[test]
+    fn the_container_starts_off_the_callers_thread() {
+        if available().is_err() {
+            eprintln!("skipped: podman isn't installed");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("gauntlet-podman-start-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = spec(&root.canonicalize().unwrap());
+        s.settings.image = "localhost:1/gauntlet-no-such-image:none".into();
+        let policy = crate::sandbox::BashPolicy::Podman(std::sync::Arc::new(Container::new(s)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx2 = tx.clone();
+        let t = std::time::Instant::now();
+        crate::agent::spawn_bash("echo hi", &policy, &root, std::time::Duration::from_secs(60), move |o| tx2.send(o).unwrap(), move |r| tx.send(r).unwrap()).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_millis(200), "returned before podman ran: {:?}", t.elapsed());
+        let first = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(first.contains("starting the podman container") && first.contains("gauntlet-no-such-image"), "{first}");
+        let done = rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(done.starts_with("error: podman couldn't start the container"), "{done}");
     }
 
     /// Against real Podman (skipped without it, or without the test image

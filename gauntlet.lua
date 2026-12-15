@@ -161,8 +161,9 @@ gauntlet.models = {
 -- the directory gauntlet was started in.
 
 -- /team asks which layout to start: "scrum" (architect, scrummaster, developer,
--- tester, e2e) or "pair" (senior designs and reviews, junior codes). This is the
--- one it starts at.
+-- tester, e2e), "pair" (senior designs and reviews, junior codes) or "research"
+-- (lead, researchers and checkers search the web and write up what they find
+-- in research/). This is the one it starts at.
 -- gauntlet.team_layout = "scrum"   -- the default
 -- It also asks how many of each role to start, and each one's model; these are the defaults.
 -- gauntlet.team_counts = { developer = 2, tester = 1 }

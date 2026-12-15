@@ -31,6 +31,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/clear", "start a new conversation"),
     ("/model [name]", "pick the chat's model (or switch by name); / in the Team view picks an agent's"),
     ("/system [text]", "show, set, or (`/system -`) reset the system prompt"),
+    ("/chat <text>", "send just the text: no system prompt, memory or tools"),
     ("/prompt [name|auto]", "show the chosen prompt (gauntlet.prompts), pin one (a+b joins), or go back to auto"),
     ("/tools", "list the chat's tools and the per-prompt request limit"),
     ("/mode [name]", "show or set the agent mode: manual, auto, plan"),
