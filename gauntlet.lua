@@ -67,6 +67,12 @@ gauntlet.model  = "qwen4-35b-a3b"          -- Qwen4 35B A3B UD-Q5_K_XL
 -- fields to send, e.g. { off = false, high = { reasoning_effort = "xhigh" } };
 -- levels not listed use the usual fields. The small tiers below are a guess:
 -- prompts/bench-agent.lua compares the prompts on a model.
+-- write_blocks = true makes the agent's `write` take a file from a code block:
+-- the model writes the contents as a fenced block in its reply and then calls
+-- write with only the path (or calls write first and is then asked for the
+-- block). For models that get long files wrong inside a tool call. Default
+-- false: try it per model. qwen3.5-4b did worse with it (it calls write first
+-- every time, and the extra exchange makes magma re-read part of the prompt).
 
 -- `price` is USD per million tokens, for the cost column of the usage
 -- dashboard (/usage): { input, output, long? }, where long = { above, input,

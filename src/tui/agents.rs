@@ -10,6 +10,16 @@
 use super::*;
 use crate::chat::context_exceeded;
 
+/// How many replies in a row may hit the token limit without a tool call and
+/// still get `CUT_NUDGE` before the agent goes idle.
+const CUT_NUDGES: u32 = 2;
+
+/// Sent after a reply that hit the token limit with no tool call left in it.
+const CUT_NUDGE: &str = "Your last reply hit the token limit and was cut off, so any tool call in it \
+was lost and nothing was run. If you were writing a large file, write it in smaller pieces: \
+a first part with `write`, then add the rest with `edit`. Watch for repeating yourself. \
+Continue with your work.";
+
 /// How much of the Team view's right side a module's board takes; b cycles
 /// compact → full → hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +50,45 @@ impl BoardSize {
     }
 }
 
+/// Where the agent's request in flight stands, and since when: the Team view shows a long
+/// wait, so that a queued request, a long prompt and a stalled reply look different.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pulse {
+    phase: Phase,
+    /// When the phase began, or (`Writing`) when output last arrived.
+    since: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    /// Waiting for a free slot on its server.
+    Queued,
+    /// Sent; the server is reading the prompt (no output yet).
+    Prompt,
+    /// Output (text, thinking or a tool call) has been arriving.
+    Writing,
+}
+
+/// After this long without output, a reply counts as stalled.
+const QUIET: Duration = Duration::from_secs(15);
+/// ... and after this long the warning turns red.
+const STALLED: Duration = Duration::from_secs(120);
+
+impl Pulse {
+    /// What to show instead of plain "working" at `now`, if anything.
+    fn label(self, now: Instant) -> Option<(String, Style)> {
+        let waited = now.saturating_duration_since(self.since);
+        let secs = duration(waited.as_secs() as i64);
+        let warn = |d: Duration| if d >= STALLED { Style::new().red() } else { Style::new().yellow() };
+        match self.phase {
+            Phase::Queued => Some((format!("queued {secs}"), Style::new().dark_gray())),
+            Phase::Prompt => Some((format!("reading prompt {secs}"), if waited >= STALLED { warn(waited) } else { Style::new().dark_gray() })),
+            Phase::Writing if waited >= QUIET => Some((format!("no output for {secs}"), warn(waited))),
+            Phase::Writing => None,
+        }
+    }
+}
+
 pub(super) struct BackgroundAgent {
     pub(super) name: String,
     pub(super) chat: Chat,
@@ -62,6 +111,11 @@ pub(super) struct BackgroundAgent {
     /// A "context exceeded" error already led to a compaction; another one
     /// stops the agent instead of compacting in a loop.
     compact_retry: bool,
+    /// Its request in flight, if any (see [`Pulse`]).
+    pulse: Option<Pulse>,
+    /// Replies in a row that hit the token limit without a usable tool call
+    /// and got a "cut off" nudge (`CUT_NUDGES` at most).
+    cut_nudges: u32,
     /// `app.spawn { max_tokens }`: its replies' limit instead of the chat's.
     max_tokens: Option<u32>,
     /// It works in a directory of its own (`app.spawn { root }`), not the
@@ -110,6 +164,16 @@ struct AgentBatch {
 
 impl BackgroundAgent {
     /// idle, working or stopped.
+    /// The status to show at `now`: a long wait for its request (see [`Pulse`]), else
+    /// [`BackgroundAgent::status`].
+    fn status_label(&self, now: Instant) -> (String, Style) {
+        let waiting = matches!(self.state, AgentState::Thinking(_) | AgentState::Compacting(_));
+        match self.pulse.filter(|_| waiting).and_then(|p| p.label(now)) {
+            Some(label) => label,
+            None => (self.status().to_string(), Style::new().dark_gray()),
+        }
+    }
+
     pub(super) fn status(&self) -> &'static str {
         match self.state {
             AgentState::Idle => "idle",
@@ -118,9 +182,10 @@ impl BackgroundAgent {
         }
     }
 
-    /// `adaptation`: the prompts `gauntlet.prompts.adapt` adds for its model.
-    fn extras(&self, adaptation: Option<String>) -> chat::Extras {
-        let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash, false);
+    /// `adaptation`: the prompts `gauntlet.prompts.adapt` adds for its model; `blocks`:
+    /// its model writes files as code blocks (`Traits::write_blocks`).
+    fn extras(&self, adaptation: Option<String>, blocks: bool) -> chat::Extras {
+        let mut system = agent::system_prompt(self.mode, &self.workspace.root, &self.workspace.bash, false, blocks);
         if !self.system.is_empty() {
             system = format!("{system}\n\n{}", self.system);
         }
@@ -128,7 +193,7 @@ impl BackgroundAgent {
             system = format!("{system}\n\n{text}");
         }
         // Nobody is there to answer a background agent's questions.
-        let mut tools: Vec<Value> = agent::schemas(self.mode).into_iter().filter(|s| s["function"]["name"] != agent::ASK).collect();
+        let mut tools: Vec<Value> = agent::schemas(self.mode, blocks).into_iter().filter(|s| s["function"]["name"] != agent::ASK).collect();
         tools.extend(self.schemas.iter().cloned());
         chat::Extras { system: Some(system), tools: Some(Value::Array(tools)) }
     }
@@ -272,6 +337,8 @@ impl App {
             inbox: Vec::new(),
             state: AgentState::Idle,
             compact_retry: false,
+            cut_nudges: 0,
+            pulse: None,
         });
         let i = self.agents.len() - 1;
         self.note_reasoning(i);
@@ -426,6 +493,7 @@ impl App {
         }
         a.state = AgentState::Idle;
         a.chat.info("resumed");
+        a.cut_nudges = 0;
         let mail = (!a.inbox.is_empty()).then(|| a.inbox.drain(..).collect::<Vec<_>>().join("\n\n"));
         match a.chat.last_role() {
             Some("user") | Some("tool") => {
@@ -465,8 +533,9 @@ impl App {
         let target = self.agent_target(&self.agents[i]);
         let (model, max_tokens) = (self.config.targets[target].name.clone(), self.max_tokens(target));
         let adaptation = self.agent_adaptation(i);
+        let blocks = self.config.targets[target].traits.write_blocks;
         let a = &mut self.agents[i];
-        let extras = a.extras(adaptation);
+        let extras = a.extras(adaptation, blocks);
         let request = a.chat.begin(text, &model, &self.config.chat, a.max_tokens.unwrap_or(max_tokens), extras);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
@@ -485,8 +554,9 @@ impl App {
         let target = self.agent_target(&self.agents[i]);
         let (model, max_tokens) = (self.config.targets[target].name.clone(), self.max_tokens(target));
         let adaptation = self.agent_adaptation(i);
+        let blocks = self.config.targets[target].traits.write_blocks;
         let a = &mut self.agents[i];
-        let extras = a.extras(adaptation);
+        let extras = a.extras(adaptation, blocks);
         let request = a.chat.next(&model, &self.config.chat, a.max_tokens.unwrap_or(max_tokens), extras);
         let id = self.queue_agent_job(i, request);
         self.agents[i].state = AgentState::Thinking(id);
@@ -554,6 +624,7 @@ impl App {
         // Behind the main chat's requests (those jump the queue).
         self.jobs.push(Job { id, server: target.server.clone(), model: target.model.clone(), access: target.access.clone(), request, task: false, hold: false, affinity, slot: None }, false);
         self.track(id, Source::Agent(name), index);
+        self.agents[i].pulse = Some(Pulse { phase: Phase::Queued, since: Instant::now() });
         id
     }
 
@@ -574,6 +645,14 @@ impl App {
         };
         let Some(i) = owner(&self.agents, id) else { return Some(report) };
         let compacting = matches!(self.agents[i].state, AgentState::Compacting(_));
+        let pulse = &mut self.agents[i].pulse;
+        match &report {
+            Report::Started(_) => *pulse = Some(Pulse { phase: Phase::Prompt, since: Instant::now() }),
+            Report::Delta(..) => *pulse = Some(Pulse { phase: Phase::Writing, since: Instant::now() }),
+            // Before routing: what it finishes may queue the next request.
+            Report::Finished(..) => *pulse = None,
+            _ => {}
+        }
         match report {
             // A summary isn't streamed into the transcript.
             Report::Started(_) | Report::Delta(..) if compacting => {}
@@ -628,15 +707,38 @@ impl App {
             }
         };
         a.compact_retry = false;
+        let mut result = result;
+        a.workspace.adopt_block(&mut result);
+        let cut = result.finish == "length";
         let calls = a.chat.finish(Ok(result));
         if calls.is_empty() {
             a.state = AgentState::Idle;
+            let mail = (!a.inbox.is_empty()).then(|| a.inbox.drain(..).collect::<Vec<_>>().join("\n\n"));
+            // A reply cut off at the token limit usually lost a tool call (a small model
+            // looping inside a `write`), and idling would leave a team waiting on it for
+            // good: tell it what happened and let it go on, a few times in a row at most.
+            if cut && a.cut_nudges < CUT_NUDGES {
+                a.cut_nudges += 1;
+                let nudge = CUT_NUDGE.to_string();
+                self.agent_send(i, mail.map_or(nudge.clone(), |m| format!("{nudge}\n\n{m}")));
+                return;
+            }
+            if cut && mail.is_none() {
+                a.chat.info(format!(
+                    "idle: {CUT_NUDGES} replies in a row were cut off; r in the Team view (or /team resume {}) retries",
+                    a.name
+                ));
+            } else if !cut {
+                a.cut_nudges = 0;
+            }
             // Mail that came in meanwhile starts the next turn.
-            if !a.inbox.is_empty() {
-                let mail = a.inbox.drain(..).collect::<Vec<_>>().join("\n\n");
+            if let Some(mail) = mail {
                 self.agent_send(i, mail);
             }
             return;
+        }
+        if !cut {
+            a.cut_nudges = 0;
         }
         a.state = AgentState::Tools(AgentBatch { calls, results: Vec::new(), entry: 0, bash: None });
         self.agent_advance(i);
@@ -646,6 +748,7 @@ impl App {
     /// then send the next turn.
     fn agent_advance(&mut self, i: usize) {
         loop {
+            let blocks = self.config.targets[self.agent_target(&self.agents[i])].traits.write_blocks;
             let a = &mut self.agents[i];
             let AgentState::Tools(batch) = &mut a.state else { return };
             if batch.bash.is_some() {
@@ -655,8 +758,21 @@ impl App {
             if n == batch.calls.len() {
                 let AgentState::Tools(batch) = std::mem::replace(&mut a.state, AgentState::Idle) else { unreachable!() };
                 a.chat.tool_results(&batch.calls, &batch.results);
-                if !a.inbox.is_empty() {
+                if let Some(note) = a.workspace.awaiting_note() {
+                    a.chat.note(note);
+                }
+                let repeat = a.chat.repeat_check(&batch.calls, &batch.results);
+                if let chat::Repeat::Nudge(note) = &repeat {
+                    a.chat.note(note.clone());
+                }
+                let mail = !a.inbox.is_empty();
+                if mail {
                     a.chat.note(a.inbox.drain(..).collect::<Vec<_>>().join("\n\n"));
+                }
+                // Mail is something new to act on; without it, the loop ends here.
+                if let (chat::Repeat::Stop(n), false) = (&repeat, mail) {
+                    a.chat.info(format!("paused: the same tool call {n} times in a row with the same result; a message (or r) wakes it again"));
+                    return;
                 }
                 if a.chat.turns >= a.max_turns {
                     a.chat.info(format!("paused after {} requests (max_turns); a message wakes it again", a.max_turns));
@@ -682,7 +798,9 @@ impl App {
                 continue;
             }
 
-            let prepared = a.workspace.prepare(&call.name, &call.arguments, a.mode);
+            let reply = blocks.then(|| a.chat.last_reply());
+            let AgentState::Tools(batch) = &a.state else { unreachable!("checked above") };
+            let prepared = a.workspace.prepare_call(&batch.calls, n, reply, a.mode);
             let result = match prepared {
                 None => {
                     let mut e = ToolEntry::new(format!("{} {}", call.name, call.arguments), ToolStatus::Failed);
@@ -824,6 +942,7 @@ impl App {
             None => Some(detail),
         };
         let spinner = self.spinner();
+        let now = Instant::now();
         self.agent_sel = self.agent_sel.min(self.agents.len().saturating_sub(1));
 
         let rows: Vec<Line> = self
@@ -838,7 +957,8 @@ impl App {
                 };
                 let marker = if n == self.agent_sel { "▶ " } else { "  " };
                 let mut spans = vec![Span::raw(marker), Span::styled(format!("{icon} "), style), Span::raw(a.name.clone()).bold()];
-                spans.push(format!("  {}", a.status()).dark_gray());
+                let (status, status_style) = a.status_label(now);
+                spans.push(Span::styled(format!("  {status}"), status_style));
                 let target = &self.config.targets[self.agent_target(a)];
                 spans.push(format!(" · {}", target.name).dark_gray());
                 if let Some(level) = &a.reasoning {
@@ -878,7 +998,10 @@ impl App {
                 detail,
             ),
             (Some(detail), Some(a)) => {
-                let block = Block::bordered().title(Line::from(vec![format!(" {} ", a.name).bold(), format!("{} ", a.status()).dark_gray(), format!("· {model} · reasoning {level} ").dark_gray()]));
+                let block = Block::bordered().title(Line::from(vec![format!(" {} ", a.name).bold(), {
+                    let (status, style) = a.status_label(Instant::now());
+                    Span::styled(format!("{status} "), style)
+                }, format!("· {model} · reasoning {level} ").dark_gray()]));
                 let inner = block.inner(detail);
                 frame.render_widget(block, detail);
                 let ctx = chat::Ctx {
@@ -1034,7 +1157,22 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{context_exceeded, duration, progress_lines, wrap};
+    use super::{context_exceeded, duration, progress_lines, wrap, Phase, Pulse};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_long_wait_is_named_by_what_it_waits_for() {
+        let start = Instant::now();
+        let label = |phase, secs| Pulse { phase, since: start }.label(start + Duration::from_secs(secs)).map(|(text, _)| text);
+        assert_eq!(label(Phase::Queued, 4).as_deref(), Some("queued 4s"));
+        assert_eq!(label(Phase::Prompt, 75).as_deref(), Some("reading prompt 1m 15s"));
+        // Output arriving is plain "working"; a pause of 15s or more is called out.
+        assert_eq!(label(Phase::Writing, 3), None);
+        assert_eq!(label(Phase::Writing, 40).as_deref(), Some("no output for 40s"));
+        let style = |phase, secs| Pulse { phase, since: start }.label(start + Duration::from_secs(secs)).unwrap().1;
+        assert_eq!(style(Phase::Writing, 40), ratatui::style::Style::new().yellow());
+        assert_eq!(style(Phase::Writing, 300), ratatui::style::Style::new().red());
+    }
 
     #[test]
     fn context_errors_are_recognized() {

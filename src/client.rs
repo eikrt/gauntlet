@@ -295,6 +295,7 @@ pub fn complete(
 
     out.elapsed = started.elapsed();
     out.content = out.content.trim().to_string();
+    drop_cut_calls(&mut out);
     if out.tokens_per_sec.is_none() {
         if let (Some(u), Some(ttft)) = (&out.usage, out.ttft) {
             let gen = (out.elapsed - ttft).as_secs_f64();
@@ -304,6 +305,16 @@ pub fn complete(
         }
     }
     Ok(out)
+}
+
+/// A reply cut off by the token limit can end in a call whose arguments were still being
+/// written (servers stream them as they go). It can't be made, so it is dropped: the
+/// reply then ends without it, as cut off, which callers report (agents get told).
+/// Empty arguments are kept (llama.cpp sends them for calls without parameters).
+fn drop_cut_calls(out: &mut Outcome) {
+    if out.finish == "length" {
+        out.tool_calls.retain(|c| c.arguments.trim().is_empty() || serde_json::from_str::<Value>(&c.arguments).is_ok());
+    }
 }
 
 /// The messages with every tool call's `arguments` made valid JSON. A reply
@@ -443,6 +454,23 @@ mod tests {
         let set = Access { key: Some("GAUNTLET_TEST_KEY".into()), params: None };
         assert_eq!(set.bearer(), Ok(Some("Bearer sk-1".into())));
         assert!(!has_props("http://x", &set) && !has_props("https://x", &Access::default()) && has_props("http://x", &Access::default()));
+    }
+
+    #[test]
+    fn calls_cut_off_by_the_token_limit_are_dropped() {
+        let call = |args: &str| ToolCall { name: "write".into(), arguments: args.into(), ..ToolCall::default() };
+        let outcome = |finish: &str| Outcome {
+            finish: finish.into(),
+            tool_calls: vec![call("{\"path\":\"a\"}"), call(""), call("{\"path\":\"b\",\"content\":\"loop loop")],
+            ..Outcome::default()
+        };
+        let mut cut = outcome("length");
+        drop_cut_calls(&mut cut);
+        assert_eq!(cut.tool_calls.iter().map(|c| c.arguments.as_str()).collect::<Vec<_>>(), ["{\"path\":\"a\"}", ""]);
+        // Otherwise a broken call stays, and its tool answers with an error.
+        let mut stopped = outcome("tool_calls");
+        drop_cut_calls(&mut stopped);
+        assert_eq!(stopped.tool_calls.len(), 3);
     }
 
     #[test]

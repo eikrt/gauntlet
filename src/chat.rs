@@ -116,6 +116,21 @@ pub enum Action {
     Thinking,
 }
 
+/// Identical tool-call batches in a row before the model is told (`Chat::repeat_check`).
+pub const REPEAT_NUDGE: u32 = 3;
+/// ... and before the turn is ended.
+pub const REPEAT_STOP: u32 = 6;
+
+/// What `Chat::repeat_check` found.
+#[derive(Debug, PartialEq)]
+pub enum Repeat {
+    No,
+    /// A user message to add before the next request.
+    Nudge(String),
+    /// End the turn: the same batch came back this many times.
+    Stop(u32),
+}
+
 #[derive(Default)]
 pub struct Chat {
     /// Conversation sent to the model (user/assistant turns, no system).
@@ -137,6 +152,9 @@ pub struct Chat {
     /// `messages.len()` when `context_tokens` was measured: what came after
     /// (tool results, a new prompt) isn't in that count yet.
     context_mark: usize,
+    /// The last answered batch of tool calls (a hash of names, arguments and results)
+    /// and how many times in a row it has come back the same (`repeat_check`).
+    repeat: (u64, u32),
     /// Requests made for the current prompt (tool calls add more).
     pub turns: u32,
     /// Index in `messages` of the current prompt, to roll back to on failure.
@@ -204,6 +222,7 @@ impl Chat {
         self.profile = None;
         self.pinned = None;
         self.context_tokens = None;
+        self.repeat = (0, 0);
         self.revision += 1;
         self.entries.clear();
         self.scroll = None;
@@ -313,6 +332,7 @@ impl Chat {
     /// Start a reply to `prompt`; returns the request to send.
     pub fn begin(&mut self, prompt: String, model: &str, settings: &ChatSettings, max_tokens: u32, extras: Extras) -> Request {
         self.prompt_start = self.messages.len();
+        self.repeat = (0, 0);
         self.messages.push(json!({ "role": "user", "content": prompt }));
         self.revision += 1;
         self.entries.push(Entry::User(prompt));
@@ -428,6 +448,11 @@ impl Chat {
         last.flatten()
     }
 
+    /// The text of the latest reply ("" before the first, or while one is being written).
+    pub fn last_reply(&self) -> &str {
+        self.last_outcome().map_or("", |o| o.content.as_str())
+    }
+
     /// Whether the latest reply was cut off at the token limit.
     pub fn last_cut(&self) -> bool {
         self.last_outcome().is_some_and(|o| o.finish == "length")
@@ -520,6 +545,36 @@ impl Chat {
         for (call, result) in calls.iter().zip(results) {
             self.messages.push(convo::tool_message(call, result));
             self.revision += 1;
+        }
+    }
+
+    /// Guard against a model that keeps making the same tool calls: call it with each
+    /// fully answered batch. The same calls with the same results `REPEAT_NUDGE` times
+    /// in a row give `Repeat::Nudge` (a user message to add: a tool result alone doesn't
+    /// stop a small model), and `REPEAT_STOP` times give `Repeat::Stop` (end the turn;
+    /// the count starts over, so "continue" or mail gets a fresh chance). A new prompt
+    /// (`begin`) or any different batch resets it.
+    pub fn repeat_check(&mut self, calls: &[ToolCall], results: &[String]) -> Repeat {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (call, result) in calls.iter().zip(results) {
+            (&call.name, &call.arguments, result).hash(&mut h);
+        }
+        let key = h.finish();
+        self.repeat = if calls.is_empty() || self.repeat.0 != key { (key, 1) } else { (key, self.repeat.1 + 1) };
+        let n = self.repeat.1;
+        if n >= REPEAT_STOP {
+            self.repeat = (0, 0);
+            Repeat::Stop(n)
+        } else if n == REPEAT_NUDGE {
+            let what = if calls.len() == 1 { format!("the same `{}` call", calls[0].name) } else { "the same tool calls".to_string() };
+            Repeat::Nudge(format!(
+                "You have now made {what} {n} times in a row, with the same arguments, and got the same result each time. \
+                 Repeating it will not change anything. Read the result again and do something different, \
+                 or say in plain text what is stopping you."
+            ))
+        } else {
+            Repeat::No
         }
     }
 
@@ -1128,6 +1183,20 @@ mod tests {
         assert_eq!(chat.projected_tokens(0), 1000, "the reply itself is in the measured count");
         chat.tool_results(&calls, &["y".repeat(3000)]);
         assert_eq!(chat.projected_tokens(0), 2000, "a big tool result counts before it is sent");
+
+        // The same call with the same result, over and over: a nudge, then a stop.
+        let same = ["x".to_string()];
+        let seen: Vec<Repeat> = (0..REPEAT_STOP).map(|_| chat.repeat_check(&calls, &same)).collect();
+        assert!(seen.iter().enumerate().all(|(i, r)| match i as u32 + 1 {
+            REPEAT_NUDGE => matches!(r, Repeat::Nudge(text) if text.contains("the same `read` call 3 times")),
+            REPEAT_STOP => *r == Repeat::Stop(REPEAT_STOP),
+            _ => *r == Repeat::No,
+        }), "{seen:?}");
+        // After a stop the count starts over; a different result or call resets it too.
+        assert_eq!([0; 2].map(|_| chat.repeat_check(&calls, &same)), [Repeat::No, Repeat::No]);
+        assert_eq!(chat.repeat_check(&calls, &["other".to_string()]), Repeat::No);
+        assert_eq!(chat.repeat_check(&calls, &same), Repeat::No);
+        assert_eq!(chat.repeat_check(&calls, &same), Repeat::No);
 
         // A rolled-back prompt can leave the mark past the end.
         chat.messages.truncate(1);

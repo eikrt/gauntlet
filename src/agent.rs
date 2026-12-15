@@ -284,8 +284,92 @@ pub fn parse_questions(args: &Value) -> Result<Vec<Question>, String> {
     Ok(out)
 }
 
-/// OpenAI tool schemas for the built-ins available in `mode`.
-pub fn schemas(mode: Mode) -> Vec<Value> {
+/// How a model with `Traits::write_blocks` writes files (added to the system prompt).
+const WRITE_BLOCKS: &str = "\nTo create or replace a file, first write its complete contents in your reply as a fenced code block, \
+then call write with only `path`: the block becomes the file. write has no content parameter. Like this:\n\
+```\nfn main() {}\n```\n\
+followed by the call write(path = \"src/main.rs\"). Several files in one reply: one block per write call, in the same order. \
+If the file itself contains a line of ```, fence it with ```` instead.";
+
+/// The fenced code blocks of a reply, in order: what is between a line that starts with
+/// three or more backticks (anything after them, such as a language, is ignored) and the
+/// next line of only backticks, at least as many. A block that is never closed (the
+/// reply was cut off) isn't one. Each block ends with a line break unless it is empty.
+pub fn code_blocks(reply: &str) -> Vec<String> {
+    let fence = |line: &str| {
+        let line = line.trim_start_matches(' ');
+        let ticks = line.len() - line.trim_start_matches('`').len();
+        (ticks >= 3).then(|| (ticks, line[ticks..].trim().is_empty()))
+    };
+    let (mut blocks, mut open): (Vec<String>, Option<(usize, String)>) = (Vec::new(), None);
+    for line in reply.lines() {
+        match (&mut open, fence(line)) {
+            (Some((ticks, _)), Some((n, true))) if n >= *ticks => blocks.push(open.take().expect("open").1),
+            (Some((_, text)), _) => {
+                text.push_str(line);
+                text.push('\n');
+            }
+            (None, Some((ticks, _))) => open = Some((ticks, String::new())),
+            (None, None) => {}
+        }
+    }
+    blocks
+}
+
+/// A `write` call without `content` (and with arguments that parse).
+fn bare_write(call: &crate::client::ToolCall) -> bool {
+    call.name == "write" && serde_json::from_str::<Value>(&call.arguments).is_ok_and(|args| args.is_object() && args.get("content").is_none())
+}
+
+/// A call's `path` argument.
+fn path_of(call: &crate::client::ToolCall) -> Option<String> {
+    let args: Value = serde_json::from_str(&call.arguments).ok()?;
+    Some(args.get("path")?.as_str()?.to_string())
+}
+
+/// The arguments to run `calls[index]` with when the model writes files as code blocks
+/// (`Traits::write_blocks`): for a `write` without `content`, its arguments with the
+/// content taken from `reply`, the text of the same reply. `Ok(None)` for any other call
+/// (its own arguments stand). `Err` is the answer for the model when there is no block
+/// for it.
+///
+/// One such `write` takes the reply's last block; several take the blocks in order, one
+/// each, and then the numbers have to match.
+pub fn write_arguments(calls: &[crate::client::ToolCall], index: usize, reply: &str) -> Result<Option<String>, String> {
+    let bare = bare_write;
+    let Some(call) = calls.get(index).filter(|c| bare(c)) else { return Ok(None) };
+    let writes = calls.iter().filter(|c| bare(c)).count();
+    let nth = calls[..index].iter().filter(|c| bare(c)).count();
+    let mut blocks = code_blocks(reply);
+    let content = match (writes, blocks.len()) {
+        (_, 0) => {
+            let args: Value = serde_json::from_str(&call.arguments).expect("checked by `bare`");
+            let path = args.get("path").and_then(Value::as_str).unwrap_or("the file");
+            return Err(format!(
+                "nothing was written: your reply had no code block, and write has no content parameter. \
+                 Reply again, and this time start with the contents, like this:\n\
+                 ```\n(the complete contents of {path})\n```\n\
+                 and after that block, in the same reply, call write for {path}."
+            ));
+        }
+        (1, _) => blocks.pop().expect("not empty"),
+        (w, b) if w == b => blocks.swap_remove(nth),
+        (w, b) => {
+            return Err(format!(
+                "your reply has {w} write calls but {b} code blocks, so it isn't clear which block is which file. \
+                 Write one code block per write call, in the same order, or one file per reply."
+            ))
+        }
+    };
+    let mut args: Value = serde_json::from_str(&call.arguments).expect("checked by `bare`");
+    args["content"] = content.into();
+    Ok(Some(args.to_string()))
+}
+
+/// OpenAI tool schemas for the built-ins available in `mode`. With `blocks`
+/// (`Traits::write_blocks`), `write` takes its content from a code block in the reply
+/// (see `write_arguments`), so only `path` is required.
+pub fn schemas(mode: Mode, blocks: bool) -> Vec<Value> {
     let function = |name: &str, description: &str, parameters: Value| {
         json!({ "type": "function", "function": { "name": name, "description": description, "parameters": parameters } })
     };
@@ -365,15 +449,29 @@ pub fn schemas(mode: Mode) -> Vec<Value> {
             "required": ["path", "old_string", "new_string"]
         }),
     ));
-    tools.push(function(
-        "write",
-        "Create a file, or replace a whole file (read it first). Prefer edit for changes to existing files.",
-        json!({
-            "type": "object",
-            "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
-            "required": ["path", "content"]
-        }),
-    ));
+    if blocks {
+        tools.push(function(
+            "write",
+            "Create a file, or replace a whole file (read it first), from the fenced code block you wrote just before this call: \
+             the block's contents become the file. It takes only `path`. Prefer edit for changes to existing files.",
+            json!({
+                "type": "object",
+                // No `content`: a model that sees the parameter fills it in.
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        ));
+    } else {
+        tools.push(function(
+            "write",
+            "Create a file, or replace a whole file (read it first). Prefer edit for changes to existing files.",
+            json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" }, "content": { "type": "string" } },
+                "required": ["path", "content"]
+            }),
+        ));
+    }
     tools.push(function(
         "bash",
         &bash_description(),
@@ -422,7 +520,8 @@ pub fn environment() -> String {
 
 /// System prompt for the agent (the project memory and the user's
 /// `gauntlet.chat.system` / `/system` text are appended by the caller).
-pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy, ask: bool) -> String {
+/// `blocks`: the model writes files as code blocks (see `schemas`).
+pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy, ask: bool, blocks: bool) -> String {
     let mut prompt = format!(
         "You are a coding agent in the terminal app gauntlet, working in {} (the working directory; file tools can't reach outside it). {}\n\
          Tools: read (files with line numbers, or directory listings), edit (exact snippet replacement), \
@@ -438,6 +537,9 @@ pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy, ask: bool) -> S
             ""
         }
     );
+    if mode != Mode::Plan && blocks {
+        prompt.push_str(WRITE_BLOCKS);
+    }
     if mode != Mode::Plan && has_rg() {
         prompt.push_str(
             "\nSearch with rg (ripgrep), not grep or find: `rg -n 'pattern'`, `rg -n -t rust 'fn name' src/`, \
@@ -561,6 +663,9 @@ pub struct Change {
     pub old: Option<String>,
     pub new: String,
     pub diff: Vec<DiffLine>,
+    /// A `write` whose content came from a code block (`write_arguments`): its result
+    /// reminds the model how the next file is written.
+    pub from_block: bool,
 }
 
 impl Change {
@@ -600,6 +705,10 @@ pub struct Workspace {
     pub overlay: Option<crate::overlay::Overlay>,
     seen: HashMap<PathBuf, u64>,
     undo: Vec<(PathBuf, String, Option<Vec<u8>>)>,
+    /// The path of a `write` that came without its code block (`prepare_call`): the
+    /// model was asked to send the contents, and `adopt_block` takes them from the
+    /// very next reply.
+    awaiting: Option<String>,
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -610,7 +719,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 impl Workspace {
     pub fn new(root: PathBuf, bash: BashPolicy) -> Self {
-        Workspace { root, bash, overlay: None, seen: HashMap::new(), undo: Vec::new() }
+        Workspace { root, bash, overlay: None, seen: HashMap::new(), undo: Vec::new(), awaiting: None }
     }
 
     /// Resolve a model-supplied path inside the root (symlinks included).
@@ -644,6 +753,75 @@ impl Workspace {
 
     fn shown(&self, path: &Path) -> String {
         path.strip_prefix(&self.root).map_or_else(|_| path.display().to_string(), |p| p.display().to_string())
+    }
+
+    /// `prepare` for `calls[index]` of a reply. With `reply` (the reply's text, given when
+    /// the model writes files as code blocks: `Traits::write_blocks`), a `write` without
+    /// `content` gets it from its code block there (`write_arguments`), or an error for
+    /// the model when there is none.
+    pub fn prepare_call(&mut self, calls: &[crate::client::ToolCall], index: usize, reply: Option<&str>, mode: Mode) -> Option<Prepared> {
+        let call = &calls[index];
+        let reply = reply.filter(|_| mode != Mode::Plan);
+        // The call came first, without a block (small models insist on it): ask for the
+        // contents; `adopt_block` makes the next reply's block this write.
+        if let Some(path) = reply.filter(|r| bare_write(call) && code_blocks(r).is_empty()).and_then(|_| path_of(call)) {
+            let summary = format!("write {path} (waiting for its contents)");
+            if calls.iter().position(bare_write) != Some(index) {
+                return Some(Prepared::error(summary, "one file at a time: this write wasn't started. Call write for it again after the first file is written."));
+            }
+            let result = format!("ready for {path}; nothing is written yet: its contents come next.");
+            self.awaiting = Some(path);
+            return Some(Prepared::Done { summary, result, ok: true });
+        }
+        let filled = match reply {
+            Some(reply) => match write_arguments(calls, index, reply) {
+                Ok(filled) => filled,
+                Err(e) => {
+                    let path = serde_json::from_str::<Value>(&call.arguments).ok();
+                    let path = path.as_ref().and_then(|a| a.get("path")).and_then(Value::as_str).unwrap_or("");
+                    return Some(Prepared::error(format!("write {path}"), e));
+                }
+            },
+            None => None,
+        };
+        let mut prepared = self.prepare(&call.name, filled.as_deref().unwrap_or(&call.arguments), mode);
+        if let (Some(_), Some(Prepared::Change(change))) = (&filled, &mut prepared) {
+            change.from_block = true;
+        }
+        prepared
+    }
+
+    /// What to tell the model, as a user message after the tool results, when a `write`
+    /// is waiting for its contents (`prepare_call`). A tool result alone doesn't move a
+    /// small model: it repeats the call.
+    pub fn awaiting_note(&self) -> Option<String> {
+        self.awaiting.as_ref().map(|path| {
+            format!(
+                "Now send the complete contents of {path}. Reply with one fenced code block and nothing else, like this:\n\
+                 ```\n(the contents of {path})\n```\n\
+                 Do not call a tool in this reply; the block is saved as {path}."
+            )
+        })
+    }
+
+    /// A reply has arrived. If the reply before it called `write` without a code block
+    /// and was asked for the contents (`prepare_call`), and this one is a code block
+    /// without tool calls, it gets the `write` call it stands for, so that the usual
+    /// path (approval, diff, result, next turn) takes over. Only the very next reply
+    /// counts: after anything else the request is forgotten.
+    pub fn adopt_block(&mut self, outcome: &mut crate::client::Outcome) {
+        let Some(path) = self.awaiting.take() else { return };
+        if !outcome.tool_calls.is_empty() || outcome.finish == "length" || code_blocks(&outcome.content).is_empty() {
+            return;
+        }
+        // Unique within the conversation, also after a restart.
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        outcome.tool_calls.push(crate::client::ToolCall {
+            id: format!("write_block_{stamp:x}"),
+            name: "write".into(),
+            arguments: json!({ "path": path }).to_string(),
+            result: None,
+        });
     }
 
     /// Validate a built-in tool call; `None` if `name` isn't a built-in.
@@ -799,7 +977,7 @@ impl Workspace {
             Ok(new) if Some(&new) == old.as_ref() => Prepared::error(summary, "that change leaves the file as it is"),
             Ok(new) => {
                 let diff = diff(old.as_deref().unwrap_or(""), &new);
-                Prepared::Change(Change { tool, shown: self.shown(&real), path: real, old, new, diff })
+                Prepared::Change(Change { tool, shown: self.shown(&real), path: real, old, new, diff, from_block: false })
             }
         }
     }
@@ -811,9 +989,11 @@ impl Workspace {
         self.seen.insert(change.path.clone(), hash(change.new.as_bytes()));
         self.undo.push((change.path.clone(), change.shown.clone(), before));
         let lines = change.new.lines().count();
+        // Small models fall back to a bare call for the next file; say it each time.
+        let next = if change.from_block { " (from your code block; for another file, again write a code block and then call write)" } else { "" };
         Ok(match (change.tool, &change.old) {
-            ("write", None) => format!("created {} ({lines} lines)", change.shown),
-            ("write", Some(_)) => format!("wrote {} ({lines} lines, {})", change.shown, change.stat()),
+            ("write", None) => format!("created {} ({lines} lines){next}", change.shown),
+            ("write", Some(_)) => format!("wrote {} ({lines} lines, {}){next}", change.shown, change.stat()),
             _ => format!("edited {} ({})\n{}", change.shown, change.stat(), snippet(&change.diff, &change.new)),
         })
     }
@@ -1385,9 +1565,93 @@ mod tests {
     }
 
     #[test]
+    fn code_blocks_are_found_in_a_reply() {
+        let reply = "Here it is:\n\n```rust\nfn main() {}\n```\n\nAnd a note with `ticks` and ``` in a line.\n\n````md\n# Doc\n```sh\nls\n```\n````\ntail";
+        assert_eq!(code_blocks(reply), ["fn main() {}\n", "# Doc\n```sh\nls\n```\n"]);
+        // An info string doesn't close a block, an empty block is empty, and a block that
+        // never closes (a reply cut off) isn't one.
+        assert_eq!(code_blocks("```\na\n```rust\nb\n```\n```\n```\n```\nloop loop"), ["a\n```rust\nb\n", ""]);
+        assert!(code_blocks("no blocks, just ``inline`` text").is_empty());
+    }
+
+    #[test]
+    fn write_takes_its_content_from_the_replys_code_block() {
+        let call = |name: &str, args: Value| crate::client::ToolCall { name: name.into(), arguments: args.to_string(), ..Default::default() };
+        let filled = |calls: &[crate::client::ToolCall], i: usize, reply: &str| {
+            write_arguments(calls, i, reply).map(|a| a.map(|a| serde_json::from_str::<Value>(&a).unwrap()))
+        };
+        let two = "```\nls\n```\nNow the file:\n```toml\n[package]\n```";
+        // One write: the last block. Other calls, and a write with content, are left alone.
+        let calls = [call("read", json!({ "path": "a" })), call("write", json!({ "path": "Cargo.toml" })), call("write", json!({ "path": "b", "content": "x" }))];
+        assert_eq!(filled(&calls, 0, two), Ok(None));
+        assert_eq!(filled(&calls, 1, two), Ok(Some(json!({ "path": "Cargo.toml", "content": "[package]\n" }))));
+        assert_eq!(filled(&calls, 2, two), Ok(None));
+        // Several: in order, one block each.
+        let calls = [call("write", json!({ "path": "a" })), call("bash", json!({ "command": "ls" })), call("write", json!({ "path": "b" }))];
+        assert_eq!(filled(&calls, 0, two).unwrap().unwrap()["content"], "ls\n");
+        assert_eq!(filled(&calls, 2, two).unwrap().unwrap()["content"], "[package]\n");
+        assert!(filled(&calls, 0, "```\nonly one\n```").unwrap_err().contains("2 write calls but 1 code blocks"));
+        assert!(filled(&calls, 0, "no block").unwrap_err().contains("(the complete contents of a)"));
+        // Arguments that aren't JSON are left for `prepare` to report.
+        let broken = [crate::client::ToolCall { name: "write".into(), arguments: "{\"path\":".into(), ..Default::default() }];
+        assert_eq!(filled(&broken, 0, two), Ok(None));
+
+        // Through the workspace: the block becomes the file's content; without a reply
+        // (a model that sends `content`) a bare write is refused as before.
+        let mut w = workspace(&[]);
+        let calls = [call("write", json!({ "path": "Cargo.toml" }))];
+        let c = change(w.prepare_call(&calls, 0, Some(two), Mode::Auto).unwrap());
+        assert_eq!((c.shown.as_str(), c.new.as_str()), ("Cargo.toml", "[package]\n"));
+        assert!(w.apply(&c).unwrap().starts_with("created Cargo.toml (1 lines) (from your code block;"));
+        // The call alone, without a block: the model is asked for the contents, and the
+        // next reply, if it is a code block and nothing else, becomes that write.
+        let mut w = workspace(&[]);
+        let calls = [call("write", json!({ "path": "src/a.rs" })), call("write", json!({ "path": "src/b.rs" }))];
+        let (result, ok) = done(w.prepare_call(&calls, 0, Some("Writing it."), Mode::Auto).unwrap());
+        assert!(ok && result.starts_with("ready for src/a.rs; nothing is written yet"), "{result}");
+        assert!(w.awaiting_note().unwrap().starts_with("Now send the complete contents of src/a.rs."));
+        assert!(done(w.prepare_call(&calls, 1, Some("Writing it."), Mode::Auto).unwrap()).0.contains("one file at a time"));
+        let reply = |content: &str, finish: &str| crate::client::Outcome { content: content.into(), finish: finish.into(), ..Default::default() };
+        let mut next = reply("```rust\nfn a() {}\n```", "stop");
+        w.adopt_block(&mut next);
+        assert_eq!(next.tool_calls.len(), 1);
+        assert_eq!((next.tool_calls[0].name.as_str(), next.tool_calls[0].arguments.as_str()), ("write", r#"{"path":"src/a.rs"}"#));
+        let c = change(w.prepare_call(&next.tool_calls, 0, Some(&next.content), Mode::Auto).unwrap());
+        assert_eq!((c.shown.as_str(), c.new.as_str()), ("src/a.rs", "fn a() {}\n"));
+        assert_eq!(w.awaiting_note(), None);
+        // Only the very next reply counts, and only a block without calls.
+        let mut later = reply("```\nx\n```", "stop");
+        w.adopt_block(&mut later);
+        assert!(later.tool_calls.is_empty());
+        for (content, finish) in [("no block here", "stop"), ("```\ncut off", "length")] {
+            done(w.prepare_call(&calls, 0, Some(""), Mode::Auto).unwrap());
+            let mut other = reply(content, finish);
+            w.adopt_block(&mut other);
+            assert!(other.tool_calls.is_empty(), "{content}");
+        }
+        let mut w = workspace(&[]);
+        let calls = [call("write", json!({ "path": "Cargo.toml" }))];
+        assert_eq!(done(w.prepare_call(&calls, 0, None, Mode::Auto).unwrap()), ("error: missing `content`".to_string(), false));
+        // Plan mode stays read-only, whatever the reply holds.
+        assert!(done(w.prepare_call(&calls, 0, Some(two), Mode::Plan).unwrap()).0.contains("plan mode is read-only"));
+    }
+
+    #[test]
+    fn models_that_write_code_blocks_get_a_write_without_content() {
+        let write = |blocks| schemas(Mode::Auto, blocks).into_iter().find(|s| s["function"]["name"] == "write").unwrap();
+        assert_eq!(write(false)["function"]["parameters"]["required"], json!(["path", "content"]));
+        assert_eq!(write(true)["function"]["parameters"]["required"], json!(["path"]));
+        let root = PathBuf::from("/work");
+        let prompt = |mode, blocks| system_prompt(mode, &root, &BashPolicy::Unconfined, false, blocks);
+        assert!(prompt(Mode::Auto, true).contains("then call write with only `path`"));
+        assert!(!prompt(Mode::Auto, false).contains("fenced code block"));
+        assert!(!prompt(Mode::Plan, true).contains("fenced code block"));
+    }
+
+    #[test]
     fn plan_mode_only_reads() {
         let mut w = workspace(&[("f.txt", "x")]);
-        let names = |mode| schemas(mode).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let names = |mode| schemas(mode, false).iter().map(|s| s["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         assert_eq!(names(Mode::Plan), ["read", ASK]);
         assert!(names(Mode::Auto).iter().any(|n| n == ASK));
         let ask = json!({ "questions": [{ "question": "Which?", "header": "Pick", "options": [{ "label": "a" }, { "label": "b" }] }] });
@@ -1451,7 +1715,7 @@ mod tests {
             hardening: Hardening::default(),
             isolation: None,
         };
-        let prompt = system_prompt(Mode::Manual, &root, &policy, true);
+        let prompt = system_prompt(Mode::Manual, &root, &policy, true, false);
         assert!(prompt.contains("write only in the working directory, /tmp and $TMPDIR, plus /home/me/.cargo."), "{prompt}");
         assert!(!prompt.contains(&format!("{},", tmp.display())), "temp dir path leaked: {prompt}");
         assert!(prompt.contains("Today is ") && prompt.contains(std::env::consts::ARCH));
@@ -1468,7 +1732,7 @@ mod tests {
                     let dev = PathBuf::from(dev).canonicalize().unwrap();
                     assert!(writable.contains(&dev), "{dev:?} missing from {writable:?}");
                 }
-                let prompt = system_prompt(Mode::Manual, &root, &settings.bash_policy(), true);
+                let prompt = system_prompt(Mode::Manual, &root, &settings.bash_policy(), true, false);
                 assert!(!prompt.contains("/dev/"), "{prompt}");
             }
             // A kernel without Landlock: nothing to check.
@@ -1480,9 +1744,9 @@ mod tests {
     #[test]
     fn agents_are_told_to_search_with_rg_when_it_exists() {
         let root = PathBuf::from("/work");
-        let manual = system_prompt(Mode::Manual, &root, &BashPolicy::Unconfined, true);
-        let plan = system_prompt(Mode::Plan, &root, &BashPolicy::Unconfined, true);
-        let bash = schemas(Mode::Auto).into_iter().find(|s| s["function"]["name"] == "bash").unwrap();
+        let manual = system_prompt(Mode::Manual, &root, &BashPolicy::Unconfined, true, false);
+        let plan = system_prompt(Mode::Plan, &root, &BashPolicy::Unconfined, true, false);
+        let bash = schemas(Mode::Auto, false).into_iter().find(|s| s["function"]["name"] == "bash").unwrap();
         let description = bash["function"]["description"].as_str().unwrap().to_string();
         // Plan mode has no bash, so no search advice there.
         assert!(!plan.contains("Search with rg"));

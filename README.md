@@ -857,8 +857,10 @@ When the model calls a tool, the call and its result appear in the transcript
 (`⚙ calculate({...})` / `⎿ 26.6`), and the reply continues with the result,
 up to `max_turns` requests per prompt (50 with the agent, 8 without). At the
 limit the reply pauses with a note; the conversation stays intact, so typing
-"continue" carries on. A tool without a handler (or an unknown
-one) ends the reply at the call. Handlers run inside gauntlet with full Lua, so
+"continue" carries on. A model that makes the same call with the same result
+three times in a row is told so; after six the reply stops with a note (a
+background agent pauses until a message or r wakes it). A tool without a
+handler (or an unknown one) ends the reply at the call. Handlers run inside gauntlet with full Lua, so
 they can read files or run commands: only configure tools you trust. Saving the
 config while the app is open updates the tools. Tool calling needs
 llama-server's `--jinja`.
@@ -976,10 +978,19 @@ of its own (`ANTHROPIC_API_KEY=sk-…`, one per line; `#` comments,
   turn thinking off), or the request fields to send, e.g. `{ off = false, high =
   { reasoning_effort = "xhigh" } }`. Levels not listed send the usual fields.
   The level itself is `gauntlet.chat.reasoning` or `/reasoning`.
+- `write_blocks`: how the agent's `write` tool gets a file's contents. With
+  `true`, the model writes the contents as a fenced code block in its reply and
+  then calls `write` with only `path`; gauntlet takes the block as the file
+  (the last block for one `write`, the blocks in order for several). The code
+  then needs no escaping, and a reply that is cut off leaves no half-made
+  call. A model that calls `write` first, without a block, is asked for the
+  contents in a user message, and the code block it replies with becomes
+  that file. Default `false`; whether it helps depends on the model, so try it
+  per model.
 
 The same keys at the top level (`gauntlet.key`, `gauntlet.params`,
 `gauntlet.context`, `gauntlet.price`, `gauntlet.tier`, `gauntlet.thinks`,
-`gauntlet.reasoning`) apply to the single `gauntlet.model`
+`gauntlet.write_blocks`, `gauntlet.reasoning`) apply to the single `gauntlet.model`
 and to entries without their own `server`.
 
 Limits: thinking may not show (these endpoints don't stream llama.cpp's

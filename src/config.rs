@@ -92,13 +92,18 @@ pub struct Traits {
     pub reasoning: BTreeMap<String, Option<serde_json::Value>>,
     /// The server is llama.cpp's (`client::has_props`).
     pub local: bool,
+    /// The agent's `write` takes the file from a code block in the reply instead of from
+    /// its arguments (`write_blocks`, default false). See `agent::write_arguments`.
+    pub write_blocks: bool,
 }
 
 impl Traits {
     fn new(own: &Endpoint, server: &str) -> Traits {
         let local = crate::client::has_props(server, &own.access);
+        let tier = own.tier.unwrap_or(if local { Tier::Small } else { Tier::Large });
         Traits {
-            tier: own.tier.unwrap_or(if local { Tier::Small } else { Tier::Large }),
+            tier,
+            write_blocks: own.write_blocks.unwrap_or(false),
             thinks: own.thinks.unwrap_or(true),
             reasoning: own.reasoning.clone().unwrap_or_default(),
             local,
@@ -688,6 +693,7 @@ fn targets(lua: &Lua, gauntlet: &Table) -> Result<Vec<Target>, Box<dyn std::erro
                         own.access = top.access.clone();
                         own.tier = own.tier.or(top.tier);
                         own.thinks = own.thinks.or(top.thinks);
+                        own.write_blocks = own.write_blocks.or(top.write_blocks);
                         own.reasoning = own.reasoning.or_else(|| top.reasoning.clone());
                         let traits = Traits::new(&own, &server);
                         Target { name, parallel: own.parallel, price: own.price.or_else(|| top.price.clone()), traits, ..default(model) }
@@ -716,6 +722,7 @@ struct Endpoint {
     price: Option<Price>,
     tier: Option<Tier>,
     thinks: Option<bool>,
+    write_blocks: Option<bool>,
     reasoning: Option<BTreeMap<String, Option<serde_json::Value>>>,
 }
 
@@ -780,8 +787,13 @@ fn endpoint(lua: &Lua, t: &Table, what: &str) -> Result<Endpoint, Box<dyn std::e
         Value::Boolean(b) => Some(b),
         _ => return Err(format!("{what}: `thinks` must be true or false").into()),
     };
+    let write_blocks = match t.get::<Value>("write_blocks")? {
+        Value::Nil => None,
+        Value::Boolean(b) => Some(b),
+        _ => return Err(format!("{what}: `write_blocks` must be true or false").into()),
+    };
     let reasoning = reasoning_levels(lua, t.get("reasoning")?, what)?;
-    Ok(Endpoint { access: crate::client::Access { key, params }, context: context.filter(|n| *n > 0), parallel, price, tier, thinks, reasoning })
+    Ok(Endpoint { access: crate::client::Access { key, params }, context: context.filter(|n| *n > 0), parallel, price, tier, thinks, write_blocks, reasoning })
 }
 
 /// USD per million tokens (`price = { input, output, long? }`), for the
@@ -1114,6 +1126,8 @@ mod tests {
                 { name = "claude", model = "c", server = "https://c/v1", reasoning = false },
                 { name = "gemini", model = "g", server = "https://g/v1", tier = "small",
                   reasoning = { off = false, high = { thinking = { budget = 9 } } } },
+                { name = "plain", model = "local-plain", write_blocks = false },
+                { name = "haiku", model = "h", server = "https://c/v1", write_blocks = true },
             }
             "#,
         )
@@ -1122,6 +1136,11 @@ mod tests {
         // Defaults: local small, hosted large; only entries without a server inherit.
         assert_eq!([&local, &big, &claude, &gemini].map(|t| t.tier), [Tier::Small, Tier::Large, Tier::Large, Tier::Small]);
         assert_eq!([&local, &big, &claude, &gemini].map(|t| t.thinks), [false, true, true, true]);
+        // Files from code blocks: only where an entry (or the top level) asks for it.
+        assert_eq!([&local, &big, &claude, &gemini].map(|t| t.write_blocks), [false; 4]);
+        assert_eq!([4, 5].map(|i| cfg.targets[i].traits.write_blocks), [false, true]);
+        let top = load_str("blocks-top", "gauntlet.write_blocks = true\ngauntlet.models = { 'a', { name = 'h', model = 'h', server = 'https://c/v1' } }").unwrap();
+        assert_eq!([0, 1].map(|i| top.targets[i].traits.write_blocks), [true, false]);
 
         assert_eq!(local.reasoning_fields("off"), Some(crate::client::reasoning_extra("off", true)));
         assert_eq!(gemini.reasoning_fields("low"), Some(serde_json::json!({ "reasoning_effort": "low" })));
@@ -1147,6 +1166,7 @@ mod tests {
         for (i, (body, wanted)) in [
             ("gauntlet.tier = 'huge'", "`tier` must be"),
             ("gauntlet.thinks = 'no'", "`thinks` must be"),
+            ("gauntlet.write_blocks = 1", "`write_blocks` must be"),
             ("gauntlet.reasoning = 'low'", "gauntlet.chat.reasoning"),
             ("gauntlet.reasoning = { medium = {} }", "keys are levels"),
             ("gauntlet.reasoning = { low = true }", "`reasoning.low` must be"),

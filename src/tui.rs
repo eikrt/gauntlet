@@ -819,11 +819,16 @@ impl App {
     /// right away), then the user's system
     /// prompt. Tools: the agent's (filtered by mode) plus the configured Lua
     /// tools, which plan mode leaves out since their side effects are unknown.
+    /// Whether the chat's model writes files as code blocks (`Traits::write_blocks`).
+    fn write_blocks(&self) -> bool {
+        self.config.targets[self.target].traits.write_blocks
+    }
+
     fn extras(&mut self) -> chat::Extras {
         let settings = &self.config.chat;
         let mut parts = Vec::new();
         match &self.workspace {
-            Some(workspace) => parts.push(agent::system_prompt(self.mode, &workspace.root, &workspace.bash, true)),
+            Some(workspace) => parts.push(agent::system_prompt(self.mode, &workspace.root, &workspace.bash, true, self.write_blocks())),
             // A plain chat still gets the date and OS.
             None => parts.push(agent::environment()),
         }
@@ -841,7 +846,7 @@ impl App {
         if self.workspace.is_none() {
             return chat::Extras { system, tools: settings.tool_schemas.clone() };
         }
-        let mut tools = agent::schemas(self.mode);
+        let mut tools = agent::schemas(self.mode, self.write_blocks());
         if self.mode != Mode::Plan {
             if let Some(Value::Array(lua)) = &settings.tool_schemas {
                 tools.extend(lua.iter().cloned());
@@ -894,6 +899,10 @@ impl App {
             Ok(_) => self.compact_retry = false,
             Err(e) if chat::context_exceeded(e) => return self.context_full(e.clone()),
             Err(_) => {}
+        }
+        let mut result = result;
+        if let (Ok(outcome), Some(workspace)) = (&mut result, &mut self.workspace) {
+            workspace.adopt_block(outcome);
         }
         let calls = self.chat.finish(result);
         if calls.is_empty() {
@@ -969,6 +978,17 @@ impl App {
             if n == batch.calls.len() {
                 let batch = self.batch.take().expect("checked");
                 self.chat.tool_results(&batch.calls, &batch.results);
+                if let Some(note) = self.workspace.as_ref().and_then(|w| w.awaiting_note()) {
+                    self.chat.note(note);
+                }
+                match self.chat.repeat_check(&batch.calls, &batch.results) {
+                    chat::Repeat::No => {}
+                    chat::Repeat::Nudge(note) => self.chat.note(note),
+                    chat::Repeat::Stop(n) => {
+                        self.chat.info(format!("Stopped: the model made the same tool call {n} times in a row with the same result. Type \"continue\" to let it go on, or tell it what to do."));
+                        return;
+                    }
+                }
                 if !batch.stop {
                     self.continue_turn();
                 }
@@ -1005,7 +1025,9 @@ impl App {
             }
 
             let mode = self.mode;
-            let prepared = self.workspace.as_mut().and_then(|w| w.prepare(&call.name, &call.arguments, mode));
+            let reply = self.write_blocks().then(|| self.chat.last_reply());
+            let calls = &self.batch.as_ref().expect("checked").calls;
+            let prepared = self.workspace.as_mut().and_then(|w| w.prepare_call(calls, n, reply, mode));
             let prepared = match prepared {
                 None => {
                     let mut entry = ToolEntry::new(format!("{} {}", call.name, call.arguments), ToolStatus::Failed);
