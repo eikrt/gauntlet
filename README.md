@@ -1,9 +1,3 @@
-
-On macOS (and other non-Linux systems) the Linux-only code is compiled out, so
-gauntlet should build there (not yet tried on a Mac) with the chat, tasks and
-reports working. But `true` and `"vm"` are Linux-only and report themselves
-unavailable, so bash is refused. `"podman"` (through `podman machine`) is
-untested there; `false` runs commands unconfined. The file tools work either way.
 <p align="center">
   <img src="logo.svg" alt="gauntlet logo" width="220">
 </p>
@@ -384,7 +378,14 @@ queue behind the chat's. When there are any, ctrl+t opens the Team view: the
 agents with their status and model, and the selected one's live transcript
 (j/k select, `/` or m picks its model, e cycles its reasoning level, b shows or hides the board,
 pgup/pgdn scroll, x stops it, r resumes a stopped or paused one with its
-queued mail or a "continue" nudge, esc back).
+queued mail or a "continue" nudge, esc back). While an agent waits for its
+request, the status says what it waits for: `queued Ns` (no free slot yet),
+`reading prompt Ns` (the server hasn't sent a token yet) or `no output for Ns`
+(the reply stopped coming for 15 s; red after two minutes). An agent whose
+reply was cut off at the token limit without a tool call is told to continue
+and to write large files in pieces, at most twice in a row; then it idles with
+a note. A tool call cut off by the limit is dropped, so the reply counts as cut
+off instead of running half a call.
 
 `gauntlet.exec(argv, { cwd = dir })` runs a program and waits for it. Module
 code runs in the app itself, unsandboxed, like the config: only add modules
@@ -774,6 +775,12 @@ with podman), the form stays open with the reason and nothing changes.
 | `"podman"` | a rootless container per session | `podman` (NixOS: `virtualisation.podman.enable = true`) | a container: only the project is mounted |
 | `"vm"` | a QEMU/KVM micro-VM per session | `qemu-system-x86_64`, `/dev/kvm`, and Nix to build the guest | its own kernel |
 | `false` | no sandbox | | none |
+
+On macOS (and other non-Linux systems) the Linux-only code is compiled out, so
+gauntlet should build there (not yet tried on a Mac) with the chat, tasks and
+reports working. But `true` and `"vm"` are Linux-only and report themselves
+unavailable, so bash is refused. `"podman"` (through `podman machine`) is
+untested there; `false` runs commands unconfined. The file tools work either way.
 
 **Podman.** One container per session, from `podman = { image = "…" }` (default
 `docker.io/library/buildpack-deps:stable`). It runs as your uid
