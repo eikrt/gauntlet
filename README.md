@@ -514,9 +514,9 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
 - **Task board:** a team with a `scrummaster` step has a board of tasks in
   TODO, INPROGRESS, BLOCKED and DONE (`board.json` next to the mailbox).
   Everyone can `read_board()`, but only the scrummaster changes it
-  (`board_add`, `board_move`). The others email it when one of their tasks
-  changes state (`#3 → DONE: …`), so their updates can't overwrite each
-  other; it confirms, and tells whoever a finished task unblocks. When all
+  (`board_add`, `board_move`). The others' `board_move` only emails it the
+  change (`#3 → DONE: …`), so their updates can't overwrite each other; it
+  confirms, and tells whoever a finished task unblocks. When all
   tasks are DONE (or one needs a human), it mails you the board.
   Each task has story points, the scrummaster's estimate of how much time
   it takes (1, 2, 3, 5, 8, 13; `board_move` can re-estimate).

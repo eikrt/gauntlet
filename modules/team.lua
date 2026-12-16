@@ -50,7 +50,7 @@
 --
 -- A team with a step called scrummaster gets a task board (board.json next to
 -- the mailbox): everyone can read_board(), but only the scrummaster changes it
--- (board_add, board_move); the others email it when a task changes state, so
+-- (board_add, board_move). The others' board_move only emails it the change, so
 -- their updates can't overwrite each other.
 -- The scrummaster gives each task story points (how much time it takes);
 -- the Team view shows the points done / total under the agent list, and a
@@ -307,9 +307,17 @@ local function deliver(dir, names, from, to, subject, body)
     return #recipients
 end
 
+-- "in progress" → "INPROGRESS"; nil if it isn't a state.
+local function parse_state(v)
+    local state = tostring(v or ""):upper():gsub("[%s_%-]", "")
+    return has(STATES, state) and state or nil
+end
+
 -- send_message / read_inbox for agent `me`, plus the board tools when the
 -- team has a scrummaster: read_board for everyone, board_add / board_move for
--- the scrummaster only.
+-- the scrummaster, and for the others a board_move that asks it by email. (The
+-- plan they all see names board_move, so small models call it whether or not
+-- they have it.)
 local function tools_for(me, names, dir)
     local valid = { all = true, user = true }
     for _, n in ipairs(names) do valid[n] = true end
@@ -360,7 +368,34 @@ local function tools_for(me, names, dir)
         description = "The team's task board (TODO, INPROGRESS, BLOCKED, DONE) with task ids and owners. Only " .. SCRUM .. " changes it.",
         handler = function() return format_board(read_board(dir)) end,
     }
-    if me ~= SCRUM then return tools end
+    if me ~= SCRUM then
+        tools[#tools + 1] = {
+            name = "board_move",
+            description = "Report that a task changed state (TODO, INPROGRESS, BLOCKED or DONE): emails " .. SCRUM .. ", who updates the board. Don't also send_message about it.",
+            parameters = {
+                type = "object",
+                properties = {
+                    id = { type = "integer" },
+                    state = { type = "string", enum = STATES },
+                    note = { type = "string", description = "what you did (files, how to run it), or why it's blocked" },
+                },
+                required = { "id", "state" },
+            },
+            handler = function(args)
+                if type(args) ~= "table" then return "error: send {\"id\", \"state\", \"note\"?}" end
+                local state = parse_state(args.state)
+                if not state then return "error: state must be one of " .. table.concat(STATES, ", ") end
+                local t, id = find_task(read_board(dir), args.id)
+                if not t then return ("error: unknown task #%s (read_board lists them)"):format(id or tostring(args.id)) end
+                if t.state == state then return ("#%d is already %s on the board"):format(t.id, state) end
+                local change = ("#%d → %s"):format(t.id, state)
+                local note = type(args.note) == "string" and args.note ~= "" and (": " .. args.note) or ""
+                deliver(dir, names, me, SCRUM, change, change .. note)
+                return ("reported %s to %s, who updates the board; carry on"):format(change, SCRUM)
+            end,
+        }
+        return tools
+    end
     tools[#tools + 1] = {
         name = "board_add",
         description = "Add a task to the board in TODO, with its story points (how much time it takes). Returns its id.",
@@ -406,8 +441,8 @@ local function tools_for(me, names, dir)
         },
         handler = function(args)
             if type(args) ~= "table" then return "error: send {\"id\", \"state\", \"note\"?, \"points\"?}" end
-            local state = tostring(args.state or ""):upper():gsub("[%s_%-]", "")
-            if not has(STATES, state) then return "error: state must be one of " .. table.concat(STATES, ", ") end
+            local state = parse_state(args.state)
+            if not state then return "error: state must be one of " .. table.concat(STATES, ", ") end
             local estimate = args.points ~= nil and parse_points(args.points)
             if estimate == nil then return "error: points must be a whole number from 1 to 100" end
             local b = read_board(dir)
@@ -469,7 +504,7 @@ Coordinate by email: send_message(to, subject, body) with `to` = a teammate's na
         :format(step.name, #names, plan, k, step.task, #others > 0 and table.concat(others, ", ") or "none", step.flow or FLOW)
     .. (step.waits and ("\nYou begin when %s emails you; that email is your go-ahead. Until then, don't start your part (no reading around or testing on your own)."):format(step.waits) or "")
         .. group_note(step.name, names)
-        .. ((has(names, SCRUM) and step.name ~= SCRUM) and ("\nThe task board is owned by %s: read_board() shows it, but only %s changes it. Email %s whenever one of your tasks changes state (\"#3 → INPROGRESS\", \"#3 → DONE: what you did\", \"#3 → BLOCKED: why\"); don't assume a change is on the board until it's confirmed."):format(SCRUM, SCRUM, SCRUM)
+        .. ((has(names, SCRUM) and step.name ~= SCRUM) and ("\nThe task board is owned by %s: read_board() shows it, but only %s changes it. Whenever one of your tasks changes state, call board_move(id, state, note), which emails the change to %s (INPROGRESS when you start, DONE with what you did, BLOCKED with why); don't assume a change is on the board until it's confirmed."):format(SCRUM, SCRUM, SCRUM)
             .. (step.board_mode ~= "strict" and " Discuss details (bugs, how to run things) directly with the teammate concerned." or "") or "")
         .. board_rule(step, names)
         .. (step.rules and ("\n" .. step.rules) or "")

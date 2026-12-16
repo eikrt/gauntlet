@@ -1213,15 +1213,27 @@ mod tests {
         assert_eq!(titles(board), [("TODO".into(), 0), ("INPROGRESS".into(), 0), ("BLOCKED".into(), 0), ("DONE".into(), 0)]);
         let tools = |s: &SpawnSpec| s.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
 
-        // Only the scrummaster can change the board; everyone can read it.
+        // Only the scrummaster can change the board; everyone can read it, and the
+        // others' board_move just emails the scrummaster (checked below).
         assert_eq!(tools(scrum), ["send_message", "read_inbox", "read_board", "board_add", "board_move"]);
-        assert_eq!(tools(developer), ["send_message", "read_inbox", "read_board"]);
+        assert_eq!(tools(developer), ["send_message", "read_inbox", "read_board", "board_move"]);
         assert_eq!(call_tool(architect, "read_board", "{}"), "the board is empty (mode: follow)");
 
         assert_eq!(call_tool(scrum, "board_add", r#"{"title":"Parse the flag","owner":"developer","points":3}"#), "added #1 [developer] Parse the flag (3 pts)");
         assert!(call_tool(scrum, "board_add", r#"{"title":"x","owner":"tester"}"#).starts_with("error: points must be"));
         assert!(call_tool(scrum, "board_add", r#"{"title":"x","owner":"tester","points":0}"#).starts_with("error: points must be"));
         assert_eq!(call_tool(scrum, "board_add", r#"{"title":"Test it","owner":"tester","points":2,"details":"tests/flag.rs"}"#), "added #2 [tester] Test it (2 pts)");
+        take_actions();
+        assert_eq!(
+            call_tool(developer, "board_move", r##"{"id":"#1","state":"in progress","note":"on it"}"##),
+            "reported #1 → INPROGRESS to scrummaster, who updates the board; carry on"
+        );
+        let mailed = take_actions();
+        assert!(matches!(&mailed[..], [Action::Wake(to, text)] if to == "scrummaster" && text.contains("from developer") && text.contains("#1 → INPROGRESS: on it")), "{mailed:?}");
+        assert_eq!(call_tool(developer, "board_move", r#"{"id":1,"state":"TODO"}"#), "#1 is already TODO on the board");
+        assert!(call_tool(developer, "board_move", r#"{"id":9,"state":"DONE"}"#).starts_with("error: unknown task #9"));
+        assert!(call_tool(developer, "board_move", r#"{"id":1,"state":"SHIPPED"}"#).starts_with("error: state must be one of TODO"));
+        assert!(take_actions().is_empty());
         assert_eq!(call_tool(scrum, "board_move", r#"{"id":1,"state":"in progress"}"#), "#1 TODO → INPROGRESS (0/5 points done)");
         assert_eq!(call_tool(scrum, "board_move", r##"{"id":"#2","state":"BLOCKED","note":"waiting for #1"}"##), "#2 TODO → BLOCKED (0/5 points done)");
         assert_eq!(call_tool(scrum, "board_move", r#"{"id":1,"state":"DONE","note":"src/flag.rs","points":5}"#), "#1 INPROGRESS → DONE (5/7 points done)");
@@ -1236,7 +1248,7 @@ mod tests {
         let started = p.started.expect("the team's start time");
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         assert!((started - now).abs() < 60, "{started}");
-        assert_eq!(shown.iter().filter(|a| matches!(a, Action::Board(_))).count(), 5);
+        assert_eq!(shown.iter().filter(|a| matches!(a, Action::Board(_))).count(), 3);
         // The timer shows from the start, before there are any tasks.
         assert!(actions.iter().any(|a| matches!(a, Action::Progress(Some(p)) if p.total == 0 && p.started == Some(started))), "{actions:?}");
         // All points done stops the clock; new work starts it again.
