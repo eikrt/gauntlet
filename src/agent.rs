@@ -540,7 +540,15 @@ pub fn system_prompt(mode: Mode, root: &Path, bash: &BashPolicy, ask: bool, bloc
     if mode != Mode::Plan && blocks {
         prompt.push_str(WRITE_BLOCKS);
     }
-    if mode != Mode::Plan && has_rg() {
+    if let BashPolicy::Remote(r) = bash {
+        prompt.push_str(&format!(
+            "\nThe working directory is on the remote host {} and you work there over ssh: the file tools and bash both run on that host, \
+             not on the user's machine (the OS named above is the user's machine; check the remote one with `uname -a` if it matters). \
+             Each call is a new ssh command, so they are a little slower; commands there are not sandboxed, so be careful.",
+            r.host
+        ));
+    }
+    if mode != Mode::Plan && has_rg() && !matches!(bash, BashPolicy::Remote(_)) {
         prompt.push_str(
             "\nSearch with rg (ripgrep), not grep or find: `rg -n 'pattern'`, `rg -n -t rust 'fn name' src/`, \
              `rg --files | rg 'name'` to find files, `rg -l 'pattern'` for just the file names. \
@@ -727,6 +735,10 @@ impl Workspace {
         if path.trim().is_empty() {
             return Err("empty path".into());
         }
+        if self.remote().is_some() {
+            // No canonicalizing over ssh: `..` can't leave the root, symlinks there aren't checked.
+            return crate::remote::normalize(&self.root, path).ok_or_else(|| format!("{path} is outside the working directory {}", self.root.display()));
+        }
         let joined = self.root.join(path);
         // Canonicalize the longest existing ancestor, then re-append the rest.
         let mut existing = joined.as_path();
@@ -749,6 +761,14 @@ impl Workspace {
             return Err(format!("{path} is hidden from the agent (gauntlet.agent.hide)"));
         }
         Ok(real)
+    }
+
+    /// The ssh host and directory this workspace is on (`/dir host:/path`).
+    pub fn remote(&self) -> Option<&crate::remote::Remote> {
+        match &self.bash {
+            BashPolicy::Remote(r) => Some(r),
+            _ => None,
+        }
     }
 
     fn shown(&self, path: &Path) -> String {
@@ -1002,6 +1022,9 @@ impl Workspace {
     /// other way, e.g. the project memory in the system prompt), so it can
     /// be edited without a `read` first. Paths outside the root are ignored.
     pub fn mark_read(&mut self, path: &Path) {
+        if self.remote().is_some() {
+            return;
+        }
         if let (Ok(real), Ok(bytes)) = (path.canonicalize(), self.fs_read(path)) {
             if real.starts_with(&self.root) {
                 self.seen.insert(real, hash(&bytes));
@@ -1010,6 +1033,9 @@ impl Workspace {
     }
 
     fn fs_read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if let Some(r) = self.remote() {
+            return r.read(path);
+        }
         match &self.overlay {
             Some(o) => o.read(path),
             None => std::fs::read(path),
@@ -1017,6 +1043,9 @@ impl Workspace {
     }
 
     fn fs_write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(r) = self.remote() {
+            return r.write(path, bytes);
+        }
         match &self.overlay {
             Some(o) => o.write(path, bytes),
             None => {
@@ -1030,6 +1059,9 @@ impl Workspace {
 
     /// Undo a file the agent created: gone from the project, or from the overlay.
     fn fs_remove(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(r) = self.remote() {
+            return r.remove(path);
+        }
         match &self.overlay {
             Some(o) => o.forget(path),
             None => std::fs::remove_file(path),
@@ -1037,10 +1069,16 @@ impl Workspace {
     }
 
     fn fs_is_dir(&self, path: &Path) -> bool {
+        if let Some(r) = self.remote() {
+            return r.is_dir(path);
+        }
         self.overlay.as_ref().map_or_else(|| path.is_dir(), |o| o.is_dir(path))
     }
 
     fn fs_list(&self, dir: &Path) -> std::io::Result<Vec<(String, bool)>> {
+        if let Some(r) = self.remote() {
+            return r.list(dir);
+        }
         match &self.overlay {
             Some(o) => o.list(dir),
             None => Ok(std::fs::read_dir(dir)?.filter_map(Result::ok).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir())).collect()),
@@ -1050,6 +1088,8 @@ impl Workspace {
     /// Use a session's overlay (or none): the file tools go through it, and
     /// so does isolated bash (it mounts the same upper dir).
     pub fn set_overlay(&mut self, overlay: Option<crate::overlay::Overlay>) {
+        // The review overlay is a local mount; a remote directory has none.
+        let overlay = overlay.filter(|_| self.remote().is_none());
         if let BashPolicy::Landlock { isolation: Some(plan), .. } = &mut self.bash {
             plan.overlay = overlay.as_ref().map(|o| (o.upper.clone(), o.work.clone()));
             if let Some(base) = overlay.as_ref().and_then(|o| o.upper.parent()) {
@@ -1159,7 +1199,7 @@ impl BashHandle {
         }
         kill_inside(self.kill_inside.as_deref());
         if let Some(pgid) = self.pgid {
-            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status();
+            let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).stderr(Stdio::null()).status();
         }
     }
 }
@@ -1278,6 +1318,8 @@ pub fn spawn_bash(
     if let BashPolicy::Podman(container) = policy {
         return spawn_podman_bash(command, policy, container.clone(), cwd, timeout, on_output, on_done);
     }
+    // A remote root isn't a local directory: ssh itself starts anywhere.
+    let cwd = if matches!(policy, BashPolicy::Remote(_)) { Path::new("/") } else { cwd };
     // Merge stderr into stdout so the output stays in order.
     let (command, inside) = policy.spawn_parts(&format!("exec 2>&1\n{command}"))?;
     // A failure to start has already gone to on_done; nothing to kill then.
@@ -1387,7 +1429,7 @@ fn run_parts(
                     if started.elapsed() >= timeout {
                         timed_out.store(true, Ordering::SeqCst);
                         kill_inside(inside.as_deref());
-                        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).status();
+                        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{pgid}")]).stderr(Stdio::null()).status();
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(100));

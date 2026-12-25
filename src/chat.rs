@@ -36,6 +36,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tools", "list the chat's tools and the per-prompt request limit"),
     ("/mode [name]", "show or set the agent mode: manual, auto, plan"),
     ("/reasoning [level]", "show or set the chat's reasoning: off, low, high, default (the server's), or config"),
+    ("/dir [path|host:/path|-]", "show or move the agent's working directory; host:/path works on an ssh host"),
     ("/undo", "revert the agent's last file change"),
     ("/resume [N|id]", "list saved sessions, or reopen one"),
     ("/compact [focus]", "summarize older messages to free context"),

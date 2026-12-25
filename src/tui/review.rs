@@ -13,7 +13,7 @@ impl App {
         if !self.config.agent.as_ref().is_some_and(|a| a.review) {
             return None;
         }
-        let root = self.workspace.as_ref()?.root.clone();
+        let root = self.workspace.as_ref().filter(|w| w.remote().is_none())?.root.clone();
         let file = self.session.as_ref()?.file().to_path_buf();
         Some((root, file))
     }

@@ -12,6 +12,7 @@ mod overlay;
 mod permissions;
 mod podman;
 mod proxy;
+mod remote;
 mod report;
 mod results;
 mod sandbox;

@@ -424,7 +424,7 @@ pub fn take_actions() -> Vec<Action> {
 
 /// Built-in command names a module can't take.
 const RESERVED: &[&str] = &[
-    "help", "?", "chat", "clear", "new", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
+    "help", "?", "chat", "clear", "new", "dir", "cd", "model", "models", "system", "prompt", "prompts", "tools", "mode", "undo", "resume", "sessions",
     "compact", "memory", "remember", "tasks", "usage", "config", "init-sandbox", "reload", "reasoning", "modules", "diff", "apply", "discard", "quit", "exit", "q",
 ];
 
@@ -1226,11 +1226,11 @@ mod tests {
         take_actions();
         assert_eq!(
             call_tool(developer, "board_move", r##"{"id":"#1","state":"in progress","note":"on it"}"##),
-            "reported #1 → INPROGRESS to scrummaster, who updates the board; carry on"
+            "reported #1 → INPROGRESS to scrummaster, who updates the board; now do #1 with your tools (write/edit the files, build or test with bash), and report DONE only after that"
         );
         let mailed = take_actions();
         assert!(matches!(&mailed[..], [Action::Wake(to, text)] if to == "scrummaster" && text.contains("from developer") && text.contains("#1 → INPROGRESS: on it")), "{mailed:?}");
-        assert_eq!(call_tool(developer, "board_move", r#"{"id":1,"state":"TODO"}"#), "#1 is already TODO on the board");
+        assert_eq!(call_tool(developer, "board_move", r#"{"id":2,"state":"TODO"}"#), "#2 is already TODO on the board");
         assert!(call_tool(developer, "board_move", r#"{"id":9,"state":"DONE"}"#).starts_with("error: unknown task #9"));
         assert!(call_tool(developer, "board_move", r#"{"id":1,"state":"SHIPPED"}"#).starts_with("error: state must be one of TODO"));
         assert!(take_actions().is_empty());
@@ -1284,6 +1284,63 @@ mod tests {
         assert!(!dir.join("data/team/board.json").exists());
         assert!(std::fs::read_dir(dir.join("data/team")).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("board-")));
         assert_eq!(call_tool(developer, "read_board", "{}"), "the board is empty");
+    }
+
+    #[test]
+    fn team_members_cannot_report_work_they_did_not_do() {
+        let dir = setup("team-claims", "gauntlet.agent = true", &[("team.lua", include_str!("../modules/team.lua"))]);
+        let cfg = config::load(&dir.join("gauntlet.lua")).unwrap();
+        let actions = start_team(&cfg, "default Add a flag", &ctx(&dir), &[]);
+        let specs: Vec<&SpawnSpec> = actions.iter().filter_map(|a| if let Action::Spawn(s) = a { Some(&**s) } else { None }).collect();
+        let [_, scrum, developer, tester, _] = specs[..] else { panic!("{actions:?}") };
+        for (title, owner) in [("Maze", "developer"), ("Ghosts", "developer"), ("Food", "developer"), ("Tests", "tester")] {
+            call_tool(scrum, "board_add", &format!(r#"{{"title":"{title}","owner":"{owner}","points":1}}"#));
+        }
+        take_actions();
+        let done = |id: u32, changes, commands| {
+            let t = developer.tools.iter().find(|t| t.name == "board_move").unwrap();
+            let call = crate::client::ToolCall { id: "1".into(), name: "board_move".into(), arguments: format!(r#"{{"id":{id},"state":"DONE"}}"#), result: None };
+            crate::convo::call_handler_with(&developer.lua, t.handler.as_ref().unwrap(), &call, Some(crate::convo::Work { changes, commands }))
+        };
+        let mail = |spec: &SpawnSpec, subject: &str, body: &str| {
+            call_tool(spec, "send_message", &serde_json::json!({ "to": "scrummaster", "subject": subject, "body": body }).to_string())
+        };
+
+        // Nothing done: neither board_move nor an email gets through.
+        assert!(done(1, 0, 0).starts_with("error: #1 isn't done"));
+        for body in ["I've completed task #1: the maze is now implemented.\n\nNext, I'll start task #2.", "✅ Task #1: maze set up", "All 3 tasks are now complete!", "Task 2 is finished"] {
+            let reply = mail(developer, "Status", body);
+            assert!(reply.starts_with("error: not sent"), "{body}: {reply}");
+        }
+        let queued = take_actions();
+        assert!(matches!(&queued[..], [Action::Info(m)] if m.contains("developer keeps reporting tasks as done")), "{queued:?}");
+
+        // Ordinary mail does.
+        for body in ["Starting #1 now", "I'll tell you when #1 is done", "#1 isn't done yet", "Is #4 done?", "Which crate should I use for src/maze.rs?"] {
+            assert_eq!(mail(developer, "Question", body), "sent to scrummaster", "{body}");
+        }
+        assert_eq!(mail(tester, "Go?", "Is #1 complete?"), "sent to scrummaster");
+        take_actions();
+
+        // Real work earns one DONE, with the counts for the scrummaster.
+        let reply = done(1, 2, 1);
+        assert!(reply.starts_with("reported #1 → DONE") && reply.contains("your next task is #2 Ghosts"), "{reply}");
+        assert!(matches!(&take_actions()[..], [Action::Wake(to, text)] if to == "scrummaster" && text.contains("2 file changes, 1 successful commands")));
+        assert!(done(1, 2, 1).starts_with("you already reported #1 as DONE"));
+        assert!(done(2, 2, 1).starts_with("error: #2 isn't done"));
+        assert!(done(4, 3, 1).starts_with("error: #4 is tester's task"));
+        assert_eq!(mail(developer, "Maze", "#1 is done, see src/maze.rs"), "sent to scrummaster");
+        assert!(done(2, 2, 2).starts_with("reported #2 → DONE"));
+
+        // Reopened by the scrummaster: it has to be earned again.
+        call_tool(scrum, "board_move", r#"{"id":1,"state":"DONE"}"#);
+        assert!(done(1, 2, 2).starts_with("#1 is already DONE"));
+        call_tool(scrum, "board_move", r#"{"id":1,"state":"TODO"}"#);
+        assert!(done(1, 2, 2).starts_with("error: #1 isn't done"));
+        assert!(done(1, 3, 2).contains("your next task is #3 Food"));
+        // Plan mode counts nothing (call_tool passes no work), so it isn't checked.
+        assert!(call_tool(developer, "board_move", r#"{"id":3,"state":"DONE"}"#).ends_with("that was your last task"));
+        take_actions();
     }
 
     #[test]

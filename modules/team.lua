@@ -51,7 +51,10 @@
 -- A team with a step called scrummaster gets a task board (board.json next to
 -- the mailbox): everyone can read_board(), but only the scrummaster changes it
 -- (board_add, board_move). The others' board_move only emails it the change, so
--- their updates can't overwrite each other.
+-- their updates can't overwrite each other. DONE has to be earned: it's refused
+-- unless the member changed a file or ran a command successfully since its last
+-- DONE, and so is an email claiming a task is done that wasn't reported that
+-- way (small models otherwise "complete" the whole board without doing anything).
 -- The scrummaster gives each task story points (how much time it takes);
 -- the Team view shows the points done / total under the agent list, and a
 -- green check once every task is DONE.
@@ -313,18 +316,65 @@ local function parse_state(v)
     return has(STATES, state) and state or nil
 end
 
+-- Which of the tasks `mine` (unfinished ones) a text says are done: the ids in
+-- sentences like "I've completed task #2", or all for "all 8 tasks are complete".
+-- Sentences about later ("when #2 is done") or the opposite ("#2 isn't done") don't count.
+local DONE_WORDS = { "done", "complete", "completed", "finished", "implemented" }
+local NOT_YET = { "when", "once", "after", "until", "before", "if", "not" }
+local function claimed_done(text, mine)
+    local claimed = {}
+    for line in (text:lower():gsub("[%.!%?;]%s", "\n") .. "\n"):gmatch("(.-)\n") do
+        local function any(words)
+            for _, w in ipairs(words) do
+                if line:find("%f[%w]" .. w .. "%f[%W]") then return true end
+            end
+            return false
+        end
+        if (any(DONE_WORDS) or line:find("✅", 1, true)) and not any(NOT_YET) and not line:find("n['’]t%f[%W]") and not line:find("n’t", 1, true) then
+            local all = line:find("%f[%w]all%f[%W].-%f[%w]tasks%f[%W]") ~= nil
+            local ids = {}
+            for id in line:gmatch("#(%d+)") do ids[tonumber(id)] = true end
+            for id in line:gmatch("%f[%w]task%s+(%d+)") do ids[tonumber(id)] = true end
+            for _, t in ipairs(mine) do
+                if (all or ids[t.id]) and not has(claimed, t) then claimed[#claimed + 1] = t end
+            end
+        end
+    end
+    return claimed
+end
+
 -- send_message / read_inbox for agent `me`, plus the board tools when the
 -- team has a scrummaster: read_board for everyone, board_add / board_move for
 -- the scrummaster, and for the others a board_move that asks it by email. (The
 -- plan they all see names board_move, so small models call it whether or not
--- they have it.)
-local function tools_for(me, names, dir)
+-- they have it.) `told` is the team's: task states reported to the scrummaster
+-- that aren't on the board yet (id → state).
+local function tools_for(me, names, dir, told)
     local valid = { all = true, user = true }
     for _, n in ipairs(names) do valid[n] = true end
     local groups = groups_of(names)
     for g in pairs(groups) do valid[g] = true end
     local everyone = table.concat(names, ", ") .. (next(groups) and (", " .. table.concat(group_names(groups), ", ")) or "")
     local my_group = me:match("^(%a[%w_]*)%-%d+$")
+
+    -- File changes + commands at the last DONE, and how many claims were refused since.
+    local counted, refused = { changes = 0, commands = 0 }, 0
+    -- My tasks that are neither DONE nor reported DONE.
+    local function unfinished(b)
+        local mine = {}
+        for _, t in ipairs(b.tasks) do
+            if t.owner == me and (told[t.id] or t.state) ~= "DONE" then mine[#mine + 1] = t end
+        end
+        return mine
+    end
+    local function refuse(text)
+        refused = refused + 1
+        if refused == 5 then
+            gauntlet.post(("⚠ %s keeps reporting tasks as done without doing them (5 reports refused); a bigger model may be needed (/team model %s <m>)"):format(me, me))
+        end
+        return "error: " .. text
+    end
+
     local tools = {
         {
             name = "send_message",
@@ -344,6 +394,13 @@ local function tools_for(me, names, dir)
                 if to == me then return "error: that's you; send to a teammate, \"all\" or \"user\"" end
                 if not valid[to] then
                     return ("error: unknown recipient '%s'; send to one of: %s, all, user"):format(to, everyone)
+                end
+                if me ~= SCRUM and has(names, SCRUM) then
+                    local text = tostring(args.subject or "") .. "\n" .. tostring(args.body or "")
+                    local t = claimed_done(text, unfinished(read_board(dir)))[1]
+                    if t then
+                        return refuse(("not sent: it says #%d is done, but you haven't reported it DONE. Do the work for #%d (%s) with your tools first, then call board_move(%d, \"DONE\", note); that tells %s, no email needed."):format(t.id, t.id, t.title, t.id, SCRUM))
+                    end
                 end
                 local n = deliver(dir, names, me, to, args.subject or "(no subject)", args.body or "")
                 return (to == "all" or groups[to]) and ("sent to %d teammates"):format(n) or ("sent to " .. to)
@@ -371,7 +428,7 @@ local function tools_for(me, names, dir)
     if me ~= SCRUM then
         tools[#tools + 1] = {
             name = "board_move",
-            description = "Report that a task changed state (TODO, INPROGRESS, BLOCKED or DONE): emails " .. SCRUM .. ", who updates the board. Don't also send_message about it.",
+            description = "Report that a task changed state (TODO, INPROGRESS, BLOCKED or DONE): emails " .. SCRUM .. ", who updates the board. Don't also send_message about it. DONE is only accepted after you did the work with your tools.",
             parameters = {
                 type = "object",
                 properties = {
@@ -381,17 +438,41 @@ local function tools_for(me, names, dir)
                 },
                 required = { "id", "state" },
             },
-            handler = function(args)
+            handler = function(args, _, work)
                 if type(args) ~= "table" then return "error: send {\"id\", \"state\", \"note\"?}" end
                 local state = parse_state(args.state)
                 if not state then return "error: state must be one of " .. table.concat(STATES, ", ") end
-                local t, id = find_task(read_board(dir), args.id)
+                local b = read_board(dir)
+                local t, id = find_task(b, args.id)
                 if not t then return ("error: unknown task #%s (read_board lists them)"):format(id or tostring(args.id)) end
-                if t.state == state then return ("#%d is already %s on the board"):format(t.id, state) end
+                -- Reported DONE, sent back by email and worked on since: that's a new report.
+                local again = state == "DONE" and work and work.changes + work.commands > counted.changes + counted.commands
+                if told[t.id] == state and not again then return ("you already reported #%d as %s; %s will update the board"):format(t.id, state, SCRUM) end
+                if not told[t.id] and t.state == state then return ("#%d is already %s on the board"):format(t.id, state) end
                 local change = ("#%d → %s"):format(t.id, state)
                 local note = type(args.note) == "string" and args.note ~= "" and (": " .. args.note) or ""
+                if state == "DONE" then
+                    if t.owner ~= me then return ("error: #%d is %s's task; only %s reports it DONE"):format(t.id, t.owner, t.owner) end
+                    -- `work` is nil in plan mode, where nothing can be changed or run.
+                    if work then
+                        local changes, commands = work.changes - counted.changes, work.commands - counted.commands
+                        if changes + commands == 0 then
+                            return refuse(("#%d isn't done: you changed no file and ran no command successfully since your last DONE (or since you started). Do the task now (%s): write or edit the files, then build or test with bash. If earlier work already covers it, run a command that shows that. Then report DONE."):format(t.id, t.title))
+                        end
+                        counted, refused = work, 0
+                        note = note .. ("\n[counted by gauntlet since %s's last DONE: %d file changes, %d successful commands]"):format(me, changes, commands)
+                    end
+                end
                 deliver(dir, names, me, SCRUM, change, change .. note)
-                return ("reported %s to %s, who updates the board; carry on"):format(change, SCRUM)
+                told[t.id] = state
+                local reply = ("reported %s to %s, who updates the board"):format(change, SCRUM)
+                if state == "INPROGRESS" then
+                    return reply .. ("; now do #%d with your tools (write/edit the files, build or test with bash), and report DONE only after that"):format(t.id)
+                elseif state == "DONE" then
+                    local nxt = unfinished(b)[1]
+                    return reply .. (nxt and ("; your next task is #%d %s: report it INPROGRESS, then do it (or stop if it has to wait for a teammate)"):format(nxt.id, nxt.title) or "; that was your last task")
+                end
+                return reply
             end,
         }
         return tools
@@ -450,6 +531,8 @@ local function tools_for(me, names, dir)
             if not t then return ("error: unknown task #%s (read_board lists them)"):format(id or tostring(args.id)) end
             local from = t.state
             t.state, t.updated = state, os.date("%H:%M:%S")
+            -- The report has arrived, or the task is reopened and has to be reported again.
+            if told[t.id] == state or from == "DONE" then told[t.id] = nil end
             if estimate then t.points = estimate end
             t.notes = type(t.notes) == "table" and t.notes or {}
             if args.note and args.note ~= "" then t.notes[#t.notes + 1] = args.note end
@@ -504,7 +587,7 @@ Coordinate by email: send_message(to, subject, body) with `to` = a teammate's na
         :format(step.name, #names, plan, k, step.task, #others > 0 and table.concat(others, ", ") or "none", step.flow or FLOW)
     .. (step.waits and ("\nYou begin when %s emails you; that email is your go-ahead. Until then, don't start your part (no reading around or testing on your own)."):format(step.waits) or "")
         .. group_note(step.name, names)
-        .. ((has(names, SCRUM) and step.name ~= SCRUM) and ("\nThe task board is owned by %s: read_board() shows it, but only %s changes it. Whenever one of your tasks changes state, call board_move(id, state, note), which emails the change to %s (INPROGRESS when you start, DONE with what you did, BLOCKED with why); don't assume a change is on the board until it's confirmed."):format(SCRUM, SCRUM, SCRUM)
+        .. ((has(names, SCRUM) and step.name ~= SCRUM) and ("\nThe task board is owned by %s: read_board() shows it, but only %s changes it. Whenever one of your tasks changes state, call board_move(id, state, note), which emails the change to %s (INPROGRESS when you start, DONE with what you did, BLOCKED with why); don't assume a change is on the board until it's confirmed. Take one task at a time: INPROGRESS, do the work with your tools (files, bash), DONE, then the next. Saying a task is done doesn't do it: DONE is refused if you changed no file and ran no command for it."):format(SCRUM, SCRUM, SCRUM)
             .. (step.board_mode ~= "strict" and " Discuss details (bugs, how to run things) directly with the teammate concerned." or "") or "")
         .. board_rule(step, names)
         .. (step.rules and ("\n" .. step.rules) or "")
@@ -873,6 +956,7 @@ function spawn_team(app, dir, steps, goal, asks)
     -- A layout's setup (research: install web.sh) runs once, before anyone starts.
     if steps[1] and steps[1].setup then steps[1].setup(app, steps[1]) end
     local names, plan = {}, goal and { "Goal: " .. goal } or {}
+    local told = {}
     for n, s in ipairs(steps) do
         names[#names + 1] = s.name
         s.k = s.k or n
@@ -891,7 +975,7 @@ function spawn_team(app, dir, steps, goal, asks)
         app.spawn(s.name, {
             prompt = not s.waits and ("Begin your part (step %d): %s"):format(k, s.task) or nil,
             system = system_for(k, s, names, plan),
-            tools = tools_for(s.name, names, dir),
+            tools = tools_for(s.name, names, dir, told),
             mode = app.mode == "plan" and not s.place and "plan" or "auto",
             model = s.model,
             reasoning = s.reasoning,

@@ -90,7 +90,7 @@ next reply.
 
 Commands: `/help`, `/clear` (new conversation), `/model [name]` (no name: a
 picker; type to filter, enter picks), `/system
-[text]` (`/system -` resets it), `/chat <text>` (sends only the text: no system prompt, memory or tools), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/init-sandbox`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
+[text]` (`/system -` resets it), `/chat <text>` (sends only the text: no system prompt, memory or tools), `/prompt [name|auto]`, `/tools`, `/mode`, `/reasoning`, `/dir`, `/undo`, `/resume`, `/compact`, `/wtree`, `/explore`, `/memory`, `/remember`, `/tasks`, `/usage`, `/config`, `/init-sandbox`, `/modules`, `/reload`, `/diff`, `/apply`, `/discard`, `/quit`. Defaults come
 from `gauntlet.chat = { system, max_tokens, temperature = 0.7,
 max_turns, auto_compact = 0.8, reasoning, tools }` (`max_tokens`: the longest reply, thinking included; unset, it's the
 server's context size (`n_ctx`) on a local server and 4096 on hosted APIs; `max_turns`: requests per prompt, 50 with the agent, 8 without;
@@ -287,6 +287,22 @@ starts there and can only write there (and in temp dirs), see the sandbox below.
 before editing or overwriting it, and a file changed since that read is
 refused, so it never edits blind. Edits and writes show a diff; `/undo`
 reverts the last one (repeatable; in memory, for this session).
+
+`/dir <path>` moves the agent to another directory without restarting (`/dir`
+shows the current one, `/dir -` goes back to the launch directory). The sandbox
+follows: bash can then write there instead. The project memory file is read
+from the new directory; the conversation and its saved session stay where they
+are.
+
+`/dir [user@]host:/path` works on another machine over ssh (a relative path
+starts at the remote home directory; `~/.ssh/config` aliases work). `read`,
+`write`, `edit` and `bash` then all run on that host, one ssh command per call
+over a shared connection. ssh must connect without asking: key or agent
+authentication and a known host key (`ssh host true` should just work).
+**Nothing is sandboxed there**: gauntlet's sandboxes confine local commands, so
+remote commands run with the ssh user's full rights, paths are only kept under
+the remote directory lexically (symlinks there aren't checked), and the review
+overlay doesn't apply. Manual mode still asks before every edit and command.
 
 Shift+Tab cycles the mode, shown under the prompt:
 
@@ -518,6 +534,10 @@ email. Mail to `user` shows up in your chat. The status line shows `team 2⚙ 1�
   change (`#3 → DONE: …`), so their updates can't overwrite each other; it
   confirms, and tells whoever a finished task unblocks. When all
   tasks are DONE (or one needs a human), it mails you the board.
+  Members can't just claim work: DONE is refused unless the member changed
+  a file or ran a command successfully since its last DONE, and so is an
+  email saying one of its unfinished tasks is done. The DONE email carries
+  both counts. After five refusals in a row you get a notice in the chat.
   Each task has story points, the scrummaster's estimate of how much time
   it takes (1, 2, 3, 5, 8, 13; `board_move` can re-estimate).
   The Team view (ctrl+t) shows it above the transcript as four columns,

@@ -130,8 +130,25 @@ pub fn handlers<'a>(tools: &'a [Tool], calls: &[ToolCall]) -> Option<Vec<&'a Fun
 /// model produced invalid JSON). A non-string result is JSON-encoded; a Lua
 /// error is reported back to the model as the tool result.
 pub fn call_handler(lua: &Lua, handler: &Function, call: &ToolCall) -> String {
+    call_handler_with(lua, handler, call, None)
+}
+
+/// What a background agent really did with the built-in tools so far, as
+/// opposed to what it says it did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Work {
+    /// Files written or edited.
+    pub changes: u32,
+    /// Bash commands that exited with 0.
+    pub commands: u32,
+}
+
+/// `call_handler` with the calling agent's work as the handler's third
+/// argument: `{ changes, commands }`, or nil when it isn't counted.
+pub fn call_handler_with(lua: &Lua, handler: &Function, call: &ToolCall, work: Option<Work>) -> String {
     let args = check::json_to_lua(lua, &call.arguments).unwrap_or(Value::Nil);
-    match handler.call::<Value>((args, call.arguments.as_str())) {
+    let work = work.and_then(|w| lua.create_table_from([("changes", w.changes), ("commands", w.commands)]).ok());
+    match handler.call::<Value>((args, call.arguments.as_str(), work)) {
         Ok(Value::String(s)) => s.to_string_lossy(),
         Ok(Value::Nil) => String::new(),
         Ok(v) => lua.from_value::<serde_json::Value>(v).map_or_else(|e| format!("error: {e}"), |j| j.to_string()),

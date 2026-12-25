@@ -125,6 +125,8 @@ pub(super) struct BackgroundAgent {
     env: Vec<(String, String)>,
     /// Usage of earlier agents with its name, to subtract.
     usage_before: modules::AgentUsage,
+    /// Its file changes and successful commands, for its module tools.
+    work: convo::Work,
 }
 
 enum AgentState {
@@ -323,6 +325,7 @@ impl App {
             max_tokens: spec.max_tokens,
             env: spec.place.map(|p| p.env).unwrap_or_default(),
             usage_before,
+            work: convo::Work::default(),
             name: spec.name,
             model: spec.model,
             reasoning: spec.reasoning,
@@ -671,6 +674,9 @@ impl App {
                 }
             }
             Report::ToolDone(_, result) => {
+                if result.starts_with("exit code 0\n") {
+                    self.agents[i].work.commands += 1;
+                }
                 if let AgentState::Tools(b) = &mut self.agents[i].state {
                     let entry = b.entry;
                     b.bash = None;
@@ -786,7 +792,8 @@ impl App {
             // Module tools (e.g. send_message) run right away.
             if let Some(tool) = a.tools.iter().find(|t| t.name == call.name) {
                 let result = match &tool.handler {
-                    Some(h) => convo::call_handler(&a.lua, h, &call),
+                    // In plan mode it can't change or run anything, so there's nothing to count.
+                    Some(h) => convo::call_handler_with(&a.lua, h, &call, (a.mode != Mode::Plan).then_some(a.work)),
                     None => "(this tool has no handler)".to_string(),
                 };
                 let mut entry = ToolEntry::new(format!("{}({})", call.name, call.arguments), ToolStatus::Done);
@@ -827,7 +834,10 @@ impl App {
                     let mut e = ToolEntry::new(format!("{verb} {}  {}", change.shown, change.stat()), ToolStatus::Done);
                     e.diff = change.diff.clone();
                     let text = match a.workspace.apply(&change) {
-                        Ok(text) => text,
+                        Ok(text) => {
+                            a.work.changes += 1;
+                            text
+                        }
                         Err(err) => {
                             e.status = ToolStatus::Failed;
                             format!("error: {err}")

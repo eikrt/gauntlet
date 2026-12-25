@@ -144,6 +144,8 @@ pub enum BashPolicy {
     /// In a QEMU/KVM micro-VM (`sandbox = "vm"`); run by `agent::spawn_bash`
     /// through the VM's agent, not as a local command.
     Vm(std::sync::Arc<crate::vm::Vm>),
+    /// On another machine over ssh (`/dir host:/path`); not sandboxed.
+    Remote(crate::remote::Remote),
     /// `gauntlet.agent.sandbox = false`.
     Unconfined,
     /// A sandbox was asked for but can't be set up: bash is refused.
@@ -202,12 +204,16 @@ impl BashPolicy {
             let (cmd, kill) = container.command(script)?;
             return Ok((cmd, Some(kill)));
         }
+        if let BashPolicy::Remote(remote) = self {
+            let (cmd, kill) = remote.command(script);
+            return Ok((cmd, Some(kill)));
+        }
         self.local_command(script).map(|cmd| (cmd, None))
     }
 
     fn local_command(&self, script: &str) -> Result<Command, String> {
         match self {
-            BashPolicy::Podman(_) => unreachable!("handled in spawn_parts"),
+            BashPolicy::Podman(_) | BashPolicy::Remote(_) => unreachable!("handled in spawn_parts"),
             BashPolicy::Vm(_) => Err("commands in the VM go through its agent (agent::spawn_bash)".into()),
             BashPolicy::Unavailable(why) => Err(why.clone()),
             BashPolicy::Unconfined => {
@@ -318,6 +324,7 @@ impl BashPolicy {
                     crate::vm::Net::Proxy(_) => "HTTP(S) only through gauntlet's proxy (QEMU blocks the rest)".to_string(),
                 }
             ),
+            BashPolicy::Remote(r) => format!("bash and the file tools run on {} over ssh, NOT sandboxed: commands run there as the ssh user", r.host),
             BashPolicy::Unconfined => "bash is NOT sandboxed (gauntlet.agent.sandbox = false)".into(),
             BashPolicy::Unavailable(why) => why.clone(),
         }

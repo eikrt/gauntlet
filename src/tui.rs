@@ -39,6 +39,7 @@ use crate::client::{self, Delta, Outcome, ToolCall};
 use crate::config::{self, Config, Request};
 use crate::convo::{self, Conversation};
 use crate::results::Recorder;
+use crate::sandbox::BashPolicy;
 use crate::memory;
 use crate::modules;
 use crate::session::{self, Session};
@@ -364,6 +365,19 @@ enum AfterCompact {
 struct RootOverride {
     root: PathBuf,
     writable: Vec<PathBuf>,
+    /// `/dir host:/path`: the root is on this ssh host.
+    remote: Option<crate::remote::Remote>,
+    /// The user's `/dir` (not a module's): the memory file is this directory's.
+    chosen: bool,
+}
+
+impl RootOverride {
+    fn policy(&self, agent: &agent::AgentSettings) -> BashPolicy {
+        match &self.remote {
+            Some(remote) => BashPolicy::Remote(remote.clone()),
+            None => agent.bash_policy_in(&self.root, &self.writable),
+        }
+    }
 }
 
 /// How an "always allow" key reads in the UI.
@@ -1294,6 +1308,7 @@ impl App {
                 self.chat.info(format!("system prompt → {current}"));
             }
             "prompt" | "prompts" => self.prompt_command(arg),
+            "dir" | "cd" => self.dir_command(arg),
             "undo" => {
                 let message = match &mut self.workspace {
                     None => "no agent (gauntlet.agent isn't set)".to_string(),
@@ -1339,11 +1354,11 @@ impl App {
             "chat" if arg.is_empty() => self.chat.info("usage: /chat <text> — sends just the text: no system prompt, memory or tools"),
             "chat" => self.send_raw(arg.to_string()),
             "remember" if arg.is_empty() => self.chat.info("usage: /remember <note> — appends it to the project memory file"),
-            "remember" => match memory::remember(&self.cwd, arg) {
+            "remember" => match memory::remember(&self.memory_dir(), arg) {
                 Ok(path) => self.chat.info(format!("remembered in {} (used from the next message on)", path.display())),
                 Err(e) => self.chat.info(format!("can't remember: {e}")),
             },
-            "memory" => match memory::load(&self.cwd) {
+            "memory" => match memory::load(&self.memory_dir()) {
                 Some(m) => {
                     let lines = m.text.lines().count();
                     let cut = if m.truncated { " (cut to 32 KB in the prompt)" } else { "" };
@@ -1352,7 +1367,7 @@ impl App {
                 None => self.chat.info(format!(
                     "no project memory yet ({} in {}); /remember <note> creates GAUNTLET.md",
                     memory::FILES.join(" or "),
-                    self.cwd.display()
+                    self.memory_dir().display()
                 )),
             },
             "compact" => {
@@ -1650,18 +1665,80 @@ impl App {
                     }
                     Ok(Some(root)) => {
                         self.workspace = Some(Workspace::new(root.clone(), agent.bash_policy_in(&root, &writable)));
-                        self.root_override = Some(RootOverride { root, writable });
+                        self.root_override = Some(RootOverride { root, writable, remote: None, chosen: false });
                     }
                 }
             }
         }
     }
 
+    /// `/dir`: show the agent's working directory, move it to another local
+    /// directory or to one on an ssh host (`[user@]host:/path`), or (`-`) go
+    /// back to where gauntlet was launched.
+    fn dir_command(&mut self, arg: &str) {
+        let Some(agent) = self.config.agent.clone() else {
+            return self.chat.info("no agent (gauntlet.agent isn't set), so there's no working directory to change");
+        };
+        if arg.is_empty() {
+            let here = match &self.workspace {
+                Some(w) => w.remote().map_or_else(|| w.root.display().to_string(), |r| r.label()),
+                None => self.cwd.display().to_string(),
+            };
+            return self.chat.info(format!(
+                "working directory: {here}\n/dir <path> moves the agent · /dir [user@]host:/path works on an ssh host · /dir - goes back to {}",
+                self.cwd.display()
+            ));
+        }
+        if self.chat_busy() {
+            return self.chat.info("busy — esc first, then /dir");
+        }
+        let moved = if arg == "-" {
+            None
+        } else if let Some((host, path)) = crate::remote::parse(arg) {
+            match crate::remote::Remote::connect(&host, &path) {
+                Ok(remote) => Some(RootOverride { root: remote.root.clone(), writable: Vec::new(), remote: Some(remote), chosen: true }),
+                Err(e) => return self.chat.info(format!("can't work in {arg}: {e}\n(ssh must connect without asking: key or agent authentication, and a known host key)")),
+            }
+        } else {
+            // Relative paths start at the current local directory.
+            let base = match &self.root_override {
+                Some(o) if o.remote.is_none() => o.root.clone(),
+                _ => self.cwd.clone(),
+            };
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let path = match (arg, arg.strip_prefix("~/"), home) {
+                ("~", _, Some(home)) => home,
+                (_, Some(rest), Some(home)) => home.join(rest),
+                _ => base.join(arg),
+            };
+            match path.canonicalize() {
+                Ok(root) if root.is_dir() => (root != self.cwd).then(|| RootOverride { root, writable: Vec::new(), remote: None, chosen: true }),
+                Ok(root) => return self.chat.info(format!("{} isn't a directory", root.display())),
+                Err(e) => return self.chat.info(format!("can't work in {}: {e}", path.display())),
+            }
+        };
+        let (root, bash) = match &moved {
+            Some(o) => (o.root.clone(), o.policy(&agent)),
+            None => (agent.root.clone(), agent.bash_policy()),
+        };
+        let note = bash.describe();
+        let workspace = Workspace::new(root, bash);
+        let here = workspace.remote().map_or_else(|| workspace.root.display().to_string(), |r| r.label());
+        self.workspace = Some(workspace);
+        self.root_override = moved;
+        // Approvals given for one place don't carry over to another.
+        self.always.clear();
+        self.badge = None;
+        self.chat.info(format!("working directory → {here}\n{note}\n(the conversation, its saved session and running background agents stay as they are; /undo history is cleared)"));
+    }
+
     /// Where the project memory file is read from: a module's root override
     /// (e.g. a worktree) when it has one, else the launch directory.
     fn memory_dir(&self) -> PathBuf {
         match &self.root_override {
-            Some(o) if memory::find(&o.root).is_some() => o.root.clone(),
+            // A remote root has no local memory file.
+            Some(o) if o.remote.is_some() => self.cwd.clone(),
+            Some(o) if o.chosen || memory::find(&o.root).is_some() => o.root.clone(),
             _ => self.cwd.clone(),
         }
     }
@@ -1917,6 +1994,7 @@ impl App {
                 crate::sandbox::BashPolicy::Landlock { writable, .. } => writable.iter().any(|d| path.starts_with(d)),
                 crate::sandbox::BashPolicy::Podman(c) => path.starts_with(&c.spec.root) || c.spec.mounts.iter().any(|d| path.starts_with(d)),
                 crate::sandbox::BashPolicy::Vm(v) => path.starts_with(&v.spec.root),
+                crate::sandbox::BashPolicy::Remote(_) => false,
                 crate::sandbox::BashPolicy::Unconfined => true,
                 crate::sandbox::BashPolicy::Unavailable(_) => false,
             }
@@ -2026,7 +2104,7 @@ impl App {
                 self.workspace = None;
                 self.root_override = None;
             }
-            (Some(a), Some(w), Some(o)) => w.bash = a.bash_policy_in(&o.root, &o.writable),
+            (Some(a), Some(w), Some(o)) => w.bash = o.policy(a),
             (Some(a), Some(w), None) if a.root == w.root => w.bash = a.bash_policy(),
             (Some(a), _, _) => self.workspace = Some(Workspace::new(a.root.clone(), a.bash_policy())),
         }
@@ -2246,7 +2324,15 @@ impl App {
         let target = &self.config.targets[self.target];
         let mut spans = vec![
             format!(" {} ", target.name).black().on_cyan().bold(),
-            format!(" {} ", short_dir(self.root_override.as_ref().map_or(&self.cwd, |o| &o.root))).blue(),
+            format!(
+                " {} ",
+                match &self.root_override {
+                    Some(RootOverride { remote: Some(r), root, .. }) => format!("{}:{}", r.host, short_dir(root)),
+                    Some(o) => short_dir(&o.root),
+                    None => short_dir(&self.cwd),
+                }
+            )
+            .blue(),
             format!(" {} ", target.server).dark_gray(),
         ];
         if self.pending > 0 {
