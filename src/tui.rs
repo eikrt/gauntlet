@@ -492,6 +492,8 @@ struct App {
     /// A file to open in `gauntlet.editor` (`/config`); the event loop
     /// suspends the TUI for it.
     edit: Option<PathBuf>,
+    /// An ssh login to do with the TUI suspended (`/dir host:/path`): (host, the argument).
+    login: Option<(String, String)>,
     /// The terminal reports shift+enter (keyboard enhancement is on).
     enhanced: bool,
 }
@@ -583,6 +585,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
         target: 0,
         watch: Watch { mtime: mtime(&config_path), session_mtime: None, changed_at: None, last_poll: Instant::now() },
         edit: None,
+        login: None,
         enhanced: false,
         config_path,
         config,
@@ -618,6 +621,7 @@ pub fn run(config_path: PathBuf, config: Config, resume: bool) -> Result<(), Box
     }
     terminal_extras(false, app.enhanced);
     ratatui::restore();
+    crate::remote::logout();
     result
 }
 
@@ -710,6 +714,9 @@ impl App {
             }
             if let Some(path) = self.edit.take() {
                 self.run_editor(&mut terminal, &path)?;
+            }
+            if let Some((host, arg)) = self.login.take() {
+                self.run_login(&mut terminal, &host, &arg)?;
             }
         }
     }
@@ -1308,7 +1315,7 @@ impl App {
                 self.chat.info(format!("system prompt → {current}"));
             }
             "prompt" | "prompts" => self.prompt_command(arg),
-            "dir" | "cd" => self.dir_command(arg),
+            "dir" | "cd" => self.dir_command(arg, true),
             "undo" => {
                 let message = match &mut self.workspace {
                     None => "no agent (gauntlet.agent isn't set)".to_string(),
@@ -1672,10 +1679,28 @@ impl App {
         }
     }
 
+    /// `/dir host:/path` found that ssh has to ask for a password (or a
+    /// passphrase, a code, a host key): hand it the terminal for that, then
+    /// try the move again over the connection it leaves open.
+    fn run_login(&mut self, terminal: &mut DefaultTerminal, host: &str, arg: &str) -> Result<(), Box<dyn std::error::Error>> {
+        terminal_extras(false, self.enhanced);
+        ratatui::restore();
+        println!("gauntlet: logging in to {host} (ssh asks here; ctrl+c gives up)");
+        let result = crate::remote::login(host);
+        *terminal = ratatui::init();
+        terminal_extras(true, self.enhanced);
+        terminal.clear()?;
+        match result {
+            Ok(()) => self.dir_command(arg, false),
+            Err(e) => self.chat.info(format!("can't work in {arg}: {e}")),
+        }
+        Ok(())
+    }
+
     /// `/dir`: show the agent's working directory, move it to another local
     /// directory or to one on an ssh host (`[user@]host:/path`), or (`-`) go
     /// back to where gauntlet was launched.
-    fn dir_command(&mut self, arg: &str) {
+    fn dir_command(&mut self, arg: &str, login: bool) {
         let Some(agent) = self.config.agent.clone() else {
             return self.chat.info("no agent (gauntlet.agent isn't set), so there's no working directory to change");
         };
@@ -1695,9 +1720,16 @@ impl App {
         let moved = if arg == "-" {
             None
         } else if let Some((host, path)) = crate::remote::parse(arg) {
+            use crate::remote::ConnectError;
             match crate::remote::Remote::connect(&host, &path) {
                 Ok(remote) => Some(RootOverride { root: remote.root.clone(), writable: Vec::new(), remote: Some(remote), chosen: true }),
-                Err(e) => return self.chat.info(format!("can't work in {arg}: {e}\n(ssh must connect without asking: key or agent authentication, and a known host key)")),
+                // ssh has to ask for something (a password, say): the event loop
+                // lets it, with the TUI out of the way, and comes back here.
+                Err(ConnectError::Login(_)) if login => {
+                    self.login = Some((host, arg.to_string()));
+                    return;
+                }
+                Err(ConnectError::Login(e) | ConnectError::Other(e)) => return self.chat.info(format!("can't work in {arg}: {e}")),
             }
         } else {
             // Relative paths start at the current local directory.

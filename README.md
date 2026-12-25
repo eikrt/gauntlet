@@ -297,8 +297,11 @@ are.
 `/dir [user@]host:/path` works on another machine over ssh (a relative path
 starts at the remote home directory; `~/.ssh/config` aliases work). `read`,
 `write`, `edit` and `bash` then all run on that host, one ssh command per call
-over a shared connection. ssh must connect without asking: key or agent
-authentication and a known host key (`ssh host true` should just work).
+over a shared connection. If ssh needs something typed (a password, a key
+passphrase, a one-time code, or a new host key accepted), gauntlet steps aside
+once so ssh can ask in the terminal, then keeps that connection open for the
+rest of the run; it is closed when gauntlet exits. If it drops, `/dir` the
+host again to log back in.
 **Nothing is sandboxed there**: gauntlet's sandboxes confine local commands, so
 remote commands run with the ssh user's full rights, paths are only kept under
 the remote directory lexically (symlinks there aren't checked), and the review

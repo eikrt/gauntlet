@@ -1,10 +1,13 @@
 //! A working directory on another machine (`/dir [user@]host:/path`): the
 //! agent's file tools and bash go through `ssh` there.
 //!
-//! Every operation is one `ssh` command; a control master (kept for a couple
-//! of minutes) makes them cheap after the first. `BatchMode` is on, so ssh
-//! never asks for a password on the TUI's terminal: the host needs key or
-//! agent authentication, and a known host key.
+//! Every operation is one `ssh` command over a shared connection (a control
+//! master), which makes them cheap after the first. They run with `BatchMode`,
+//! so ssh never asks for anything on the TUI's terminal. When a host needs a
+//! password (or a key passphrase, a one-time code, or a host key to be
+//! accepted), `login` asks once with the TUI suspended and leaves a master
+//! connection behind that the later commands use; `logout` closes those when
+//! gauntlet exits.
 //!
 //! Nothing here is sandboxed: gauntlet's sandboxes confine local commands,
 //! and a command on the remote host runs as the ssh user. Paths are kept
@@ -16,9 +19,12 @@ use std::io::{Error, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// Exit code of our remote snippets for "no such file".
 const MISSING: i32 = 44;
+/// How long a `login` connection outlives its last use.
+const LOGIN_KEEP: &str = "4h";
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -91,13 +97,59 @@ fn program() -> std::ffi::OsString {
     .into()
 }
 
-fn ssh(host: &str) -> Command {
+/// ssh with the shared connection's socket; the caller adds the rest.
+fn shared() -> Command {
     let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map_or_else(std::env::temp_dir, PathBuf::from);
     let mut cmd = Command::new(program());
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlMaster=auto", "-o", "ControlPersist=120"]);
     cmd.arg("-o").arg(format!("ControlPath={}", dir.join("gauntlet-ssh-%C").display()));
+    cmd
+}
+
+fn ssh(host: &str) -> Command {
+    let mut cmd = shared();
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ControlMaster=auto", "-o", "ControlPersist=120"]);
     cmd.arg("--").arg(host);
     cmd
+}
+
+/// Hosts with a master connection from `login`.
+static LOGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Log in to `host` interactively: ssh asks on the terminal (which must be
+/// the user's, not the TUI's) for whatever it needs, then goes to the
+/// background as the master connection for the commands that follow. It
+/// stays until `logout`, or for `LOGIN_KEEP` idle if gauntlet dies first.
+pub fn login(host: &str) -> Result<(), String> {
+    let status = shared()
+        .args(["-f", "-N", "-o", "ControlMaster=yes", "-o", &format!("ControlPersist={LOGIN_KEEP}"), "-o", "ConnectTimeout=20"])
+        .arg("--")
+        .arg(host)
+        .status()
+        .map_err(|e| format!("can't run ssh: {e}"))?;
+    if !status.success() {
+        return Err(format!("ssh couldn't log in to {host}"));
+    }
+    let mut logins = LOGINS.lock().unwrap();
+    if !logins.iter().any(|h| h == host) {
+        logins.push(host.to_string());
+    }
+    Ok(())
+}
+
+/// Close the connections `login` opened.
+pub fn logout() {
+    for host in LOGINS.lock().unwrap().drain(..) {
+        let _ = shared().args(["-O", "exit", "--", &host]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+}
+
+/// Why `Remote::connect` failed.
+#[derive(Debug)]
+pub enum ConnectError {
+    /// ssh needs something typed (a password, a passphrase, a host key
+    /// accepted): `login` can get it.
+    Login(String),
+    Other(String),
 }
 
 /// Run `script` with bash on `host` (stdin: `input`, or nothing).
@@ -118,9 +170,17 @@ fn run(host: &str, script: &str, input: Option<&[u8]>) -> std::io::Result<Output
     let out = child.wait_with_output()?;
     // 255 is ssh's own failure (no connection, no authentication).
     if out.status.code() == Some(255) {
-        return Err(Error::other(format!("ssh {host}: {}", last_line(&out.stderr))));
+        let why = last_line(&out.stderr);
+        // With a password login this means the shared connection is gone.
+        let kind = if needs_login(&why) { ErrorKind::PermissionDenied } else { ErrorKind::Other };
+        return Err(Error::new(kind, format!("ssh {host}: {why}")));
     }
     Ok(out)
+}
+
+/// ssh gave up because it wasn't allowed to ask.
+fn needs_login(stderr: &str) -> bool {
+    stderr.contains("Permission denied") || stderr.contains("Host key verification failed")
 }
 
 fn last_line(stderr: &[u8]) -> String {
@@ -139,18 +199,21 @@ fn failure(out: &Output) -> Error {
 impl Remote {
     /// Check that `path` (relative to the remote home when not absolute) is
     /// a directory on `host`, and resolve it.
-    pub fn connect(host: &str, path: &str) -> Result<Remote, String> {
+    pub fn connect(host: &str, path: &str) -> Result<Remote, ConnectError> {
         // Quoting would stop the remote shell expanding `~`; relative paths
         // start at the home directory anyway.
         let path = path.strip_prefix("~/").unwrap_or(if path == "~" { "" } else { path });
         let script = if path.is_empty() { "cd && pwd -P".to_string() } else { format!("cd -- {} && pwd -P", quote(path)) };
-        let out = run(host, &script, None).map_err(|e| e.to_string())?;
+        let out = run(host, &script, None).map_err(|e| match e.kind() {
+            ErrorKind::PermissionDenied => ConnectError::Login(e.to_string()),
+            _ => ConnectError::Other(e.to_string()),
+        })?;
         if !out.status.success() {
-            return Err(format!("{host}: {}", last_line(&out.stderr)));
+            return Err(ConnectError::Other(format!("{host}: {}", last_line(&out.stderr))));
         }
         let root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
         if !root.is_absolute() {
-            return Err(format!("{host}: unexpected answer to pwd"));
+            return Err(ConnectError::Other(format!("{host}: unexpected answer to pwd")));
         }
         Ok(Remote { host: host.to_string(), root })
     }
